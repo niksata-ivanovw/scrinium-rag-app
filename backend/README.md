@@ -468,8 +468,8 @@ documents, the needed fact was in the excerpts for 2 with one search and for 11 
 from 9.8 to 14.3 s.
 
 Checking every question made ordinary ones much slower, so the check is skipped after a clear match. At 0.98 all 12
-chained questions are still checked, against 10 of the 92 `bg`, 6 of the 124 `bg_wiki` and 24 of the 63 English
-questions. With the skip, 11 of the 12 chained questions were answered correctly, in two runs each, and the median
+chained questions are still checked. Going by the score for the whole question, so are 10 of the 92 `bg`, 6 of the
+124 `bg_wiki` and 24 of the 63 English ones; split questions are checked more often (6 of 31 `bg` questions in all). With the skip, 11 of the 12 chained questions were answered correctly, in two runs each, and the median
 time for 31 `bg` questions was 9.2 s (15.5 s when every question was checked, 7.4 s without splitting and second
 search). The threshold was chosen on these questions. A chained question whose first search scores above it gets no
 second search, and without the reranker every question is checked.
