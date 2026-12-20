@@ -732,6 +732,7 @@ One run per configuration, December 2026, `multilingual-e5-large`, answers by `q
 | `baseline-bg-run2-overlap-title`: overlap and title headers, top 3 | bg | 0.88 | 0.88 | 0.84 | 1.00 |
 | `baseline-bg-run3-rerank`: plus reranker, best 4 of 8 | bg | 0.96 | 0.95 | 0.94 | 1.00 |
 | `baseline-bg-hybrid-rerank`: plus hybrid search (`--hybrid`) | bg | 0.93 | 0.89 | 0.96 | 1.00 |
+| `baseline-bg-hybrid-rerank-split-followup`: plus stemming, splitting and second search | bg | 0.95 | 0.97 | 0.97 | 1.00 |
 | `baseline-mini_wikipedia-e5`: no overlap, top 3 | mini_wikipedia | 0.98 | 0.95 | 0.95 | 1.00 |
 | `baseline-mini_wikipedia-run2-overlap-title` | mini_wikipedia | 1.00 | 0.94 | 0.96 | 1.00 |
 | `baseline-mini_wikipedia-run3-rerank` | mini_wikipedia | 0.98 | 0.95 | 0.99 | 1.00 |
@@ -745,6 +746,11 @@ One run per configuration, December 2026, `multilingual-e5-large`, answers by `q
   4 new correctness failures was a retrieval miss (bg-017); 4 of the 7 new faithfulness failures had the same
   context as run 3, so they come from the answer model or the judge. A question set with exact names, numbers
   and rare terms would test it better.
+- Stemming, question splitting, the second search, the new prompt and the 8192-token context were tested together on
+  `bg`, so their effects can't be told apart. Correctness is unchanged within the noise. Faithfulness rose by about
+  8 points on the hybrid run, but only 2 on run 3. A second search ran for 3 of the 92 questions, 28 were split.
+- That run is much slower: the median question took 17.3 s instead of 7.5 s. Two of its three new correctness failures
+  (bg-029, bg-wiki-011) say that a part is missing and then quote it from the excerpts.
 - Run 1 used the old chunks. Both eval accounts now hold chunks made with the current `CHUNK_SETTINGS`.
 
 ---
