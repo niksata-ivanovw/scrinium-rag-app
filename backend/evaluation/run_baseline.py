@@ -156,8 +156,9 @@ class Pipeline:
     """The app's chat engine for one account: single turn, all of the account's documents."""
 
     def __init__(self, user_id: int, top_k: int, rerank: bool = False, candidates: int = RERANK_CANDIDATES,
-                 hybrid: bool = False):
+                 hybrid: bool = False, decompose: bool = False):
         self.user_id = user_id
+        self.decompose = decompose
         # As the app's "hybrid search" setting: vector + keyword search fused with RRF before the reranker
         self.retriever_class = HybridRetriever if hybrid else PgVectorRetriever
         self.top_k = top_k
@@ -172,7 +173,8 @@ class Pipeline:
     def predict(self, question: str) -> dict:
         retriever = self.retriever_class(self.retriever_service, user_id=self.user_id, top_k=self.top_k,
                                       reranker=self.reranker, candidates=self.candidates)
-        engine = build_chat_engine(retriever, self.llm, history=[], condense_llm=self.llm)
+        engine = build_chat_engine(retriever, self.llm, history=[], condense_llm=self.llm,
+                                   decompose_llm=self.llm if self.decompose else None)
         response = engine.chat(question)
         return {
             "answer": response.response,
@@ -381,7 +383,7 @@ def run(args):
             raise SystemExit(f"Not every id was found once in the {args.dataset} questions: {wanted}")
     user_id, corpus = find_corpus(eval_email(args.dataset))
     unexpected = check_corpus(args.dataset, corpus, questions)
-    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid)
+    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid, args.decompose)
 
     if args.predict_only:
         run_type, judge_name = "predict-only", "none"
@@ -410,6 +412,7 @@ def run(args):
             "top_k": args.top_k,  # chunks the LLM gets
             "reranker": RERANK_MODEL if args.rerank else "none",
             "retrieval": f"hybrid (vector + keyword, RRF k={RRF_K}, {HYBRID_CANDIDATES} each)" if args.hybrid else "vector",
+            "query_decomposition": "yes" if args.decompose else "no",
             "retrieval_candidates": rerank_candidates(args.top_k, args.candidates) if args.rerank else args.top_k,
             # The settings in the code now. Re-ingest after changing them (scripts/reingest.py),
             # or the stored chunks don't match what is logged here.
@@ -482,6 +485,8 @@ def main():
                         help="minimum chunks the reranker chooses from (with --rerank); 2 x top-k if that is more")
     parser.add_argument("--hybrid", action="store_true",
                         help="hybrid search (vector + keyword, fused with RRF), as the app's hybrid search setting")
+    parser.add_argument("--decompose", action="store_true",
+                        help="split questions that ask for several things into sub-questions, as the app does")
     parser.add_argument("--label", default="", help="added to the run name, e.g. chunk-overlap")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions (pilot)")
     parser.add_argument("--ids", help="only these question ids, comma-separated (pilot)")

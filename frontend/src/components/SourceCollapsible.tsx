@@ -45,6 +45,8 @@ export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources })
             const page = source.page ?? (source.metadata?.page as number | undefined);
             const section = source.section || (source.metadata?.section as string | undefined);
             const chunkIdx = source.chunk_index ?? (source.metadata?.chunk_index as number | undefined);
+            // Only on questions that were split: the sub-questions this excerpt was found for
+            const subQuestions = (source.metadata?.sub_questions as string[] | undefined) ?? [];
             const scorePct = (source.similarity_score * 100).toFixed(1);
 
             return (
@@ -75,6 +77,13 @@ export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources })
                     <span className="section-name" title={section}>
                       {section}
                     </span>
+                  </div>
+                )}
+
+                {subQuestions.length > 0 && (
+                  <div className="source-section-info">
+                    <span className="section-label">{t.sources.foundFor}</span>
+                    <span>{subQuestions.join(' · ')}</span>
                   </div>
                 )}
 

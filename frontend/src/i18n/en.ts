@@ -122,6 +122,7 @@ export const en: Dictionary = {
     scoreTitle: 'Cosine similarity between the vector and the question',
     similarity: 'similarity',
     section: 'Section:',
+    foundFor: 'Found for:',
   },
 
   upload: {

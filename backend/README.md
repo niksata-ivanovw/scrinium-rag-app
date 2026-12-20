@@ -49,6 +49,7 @@ backend/
 │       ├── retriever.py         # pgvector search and full-text (keyword) search
 │       ├── hybrid_search.py     # Keyword query from a question, Reciprocal Rank Fusion
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
+│       ├── query_decomposition.py # Splits multi-part questions, merges the results of each part
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
 │       ├── chat_history.py      # Saved chats and their messages
 │       ├── user_settings.py     # Per-account settings
@@ -411,9 +412,42 @@ Migration `0008` replaces `content_tsv` and fills it for the existing chunks (it
 and PostgreSQL keeps it up to date for new chunks. No re-ingest is needed. Apply it together with the code: the
 older code doesn't stem the question, so it would miss matches in the new column.
 
+## Questions with several parts
+
+A question such as "When was X founded and who designed Y?" is split into sub-questions before the search
+(`app/services/query_decomposition.py`), because one search for the whole question often finds nothing for one half:
+
+1. Questions without a conjunction ("и", "или", "and", "or"), a comparison word or a second question mark are
+   not split and cost nothing extra.
+2. For the others, the model that rewrites follow-ups decides whether the question asks for several facts and, if
+   so, writes 2 to 4 sub-questions. If that fails, the question is searched as it is.
+3. Each sub-question and the whole question go through the normal search (hybrid and reranker as set). The
+   results are merged in turns, without repeats, up to 10 chunks, so every part keeps its best chunks.
+   A split question therefore gets more chunks than the "passages per question" setting.
+4. The answer prompt lists the sub-questions, so the model can check that none is left out.
+
+**Partial answers.** The prompts tell the model to answer the parts the excerpts support and to say which parts are
+missing. The same rule is in `CONTEXT_PROMPT`, so it also applies to users with their own system prompt.
+
+**Debugging.** The API logs the sub-questions (`rag.decompose`), and each source has `metadata.sub_questions`, the
+parts it was found for (an empty list: only the whole question found it). The app shows them under the source
+as "Found for". A part that is missing from the answer and has no fitting source was a search miss; one that has
+the right source was lost by the answer model.
+
+**Effect** (2026-12-20, hybrid search and reranker on, `top_k` 4). 60 random pairs of questions from each Bulgarian
+set, joined with "и"; number of pairs where the source passage of both halves was found:
+
+| Question set | One search, 4 chunks | One search, 8 chunks | Split (about 8 chunks) |
+|---|---|---|---|
+| `bg` | 21 | 30 | 38 |
+| `bg_wiki` | 28 | 40 | 37 |
+
+So part of the gain comes from giving the model more chunks. The pairs were split by hand here, not by the model.
+A split question takes longer to answer: one extra model call (up to 3.5 s on an M5), more searches and a longer prompt; about twice as long in our test.
+
 ## Tests
 
-Unit tests for the keyword query, the fusion, the hybrid retriever and the stemmer. They need no models or
+Unit tests for the keyword query, the fusion, the hybrid retriever, question splitting and the stemmer. They need no models or
 Ollama. The stemmer tests need the database with migration `0008` and are skipped without it:
 
 ```bash
@@ -646,6 +680,7 @@ Without `--rerank` the runner uses plain vector search, as the app did before th
 | `--rerank` | Rerank with `bge-reranker-v2-m3`, as the app does. |
 | `--candidates N` | With `--rerank`: the least number of chunks the reranker chooses from (default 8); 2 × `--top-k` if that is more. |
 | `--hybrid` | Hybrid search (vector + keyword, fused with RRF), as the app's Hybrid search setting. |
+| `--decompose` | Split questions that ask for several things, as the app always does. |
 | `--label TEXT` | Added to the run name, for example `rerank` gives `baseline-bg-rerank`. |
 | `--predict-only` | Answer the questions without judging them. |
 | `--experiment NAME` | MLflow experiment (default `rag-baseline`). |

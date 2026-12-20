@@ -120,6 +120,7 @@ export const bg = {
     scoreTitle: 'Косинусно сходство на вектора с въпроса',
     similarity: 'сходство',
     section: 'Раздел:',
+    foundFor: 'Намерен за:',
   },
 
   upload: {

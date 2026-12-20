@@ -8,16 +8,19 @@ from llama_index.core.chat_engine.condense_plus_context import DEFAULT_CONDENSE_
 from llama_index.core.base.llms.generic_utils import messages_to_history_str
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.core.memory import ChatMemoryBuffer
+from llama_index.core.prompts import PromptTemplate
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 
 from app.schemas.query import ChunkSource
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K, rrf_fuse
+from app.services.query_decomposition import decompose, merge_results, parts_instruction
 from app.services.reranker import RERANK_CANDIDATES, Reranker
 from app.services.retriever import VectorRetrieverService
 
 SYSTEM_PROMPT = (
     "You are a precise assistant. Answer the user's question SOLELY based on the provided context. "
-    "If the answer is not contained in the context, state that the information is missing. "
+    "If the context supports only part of the answer, give that part and say explicitly which part is missing. "
+    "Only if it supports no part of the answer, state that the information is missing. "
     "Answer in the language of the user's question."
 )
 
@@ -27,8 +30,12 @@ CONTEXT_PROMPT = """Here are the relevant excerpts from the documents the user s
 
 Instruction: Answer the user's latest question using ONLY facts stated in the excerpts above.
 Use the earlier conversation only to understand what the question refers to, never as a source of facts.
-If the excerpts do not contain the answer, say that the answer is not present in the selected documents,
-even if it was discussed earlier in the conversation."""
+If the question asks for several things, check each one separately: answer every part the excerpts support, and
+for each part they do not support, say explicitly that this part is not present in the selected documents.
+Never withhold a supported part because another part is missing, and never fill in a missing part yourself.
+If the excerpts support no part of the answer, say that the answer is not present in the selected documents.
+All this also holds for anything that was discussed earlier in the conversation."""
+
 
 def system_prompt_for(custom_prompt: str = "") -> str:
     """The user's own system prompt (Settings), or SYSTEM_PROMPT when they have none.
@@ -205,13 +212,16 @@ def cancellable(tokens: Generator[str, None, None], cancel: threading.Event) -> 
 
 class RAGChatEngine(CondensePlusContextChatEngine):
     """
-    CondensePlusContextChatEngine that can rewrite follow-up questions with a separate LLM.
+    CondensePlusContextChatEngine that can rewrite follow-up questions with a separate LLM, and split a
+    question that asks for several things into sub-questions that are searched one by one.
 
     Rewriting a follow-up into a standalone question is a small task; running it on a
     reasoning ("thinking") model makes it take tens of seconds and can hit the request timeout.
     """
 
     condense_llm: Optional[LLM] = None
+    # Splits questions into sub-questions (app/services/query_decomposition.py); None = search the question as it is
+    decompose_llm: Optional[LLM] = None
     scope: Optional[List[int]] = None
     # Set it to stop a running stream_chat (e.g. the client disconnected)
     cancel_event: Optional[threading.Event] = None
@@ -224,6 +234,17 @@ class RAGChatEngine(CondensePlusContextChatEngine):
             question=latest_message,
         )
         return self.condense_llm.complete(prompt).text.strip() or latest_message
+
+    def _get_nodes(self, message: str) -> List[NodeWithScore]:
+        # `message` is the standalone question: a follow-up was already rewritten
+        parts = decompose(message, self.decompose_llm) if self.decompose_llm else [message]
+        # Runs before the answer prompt is built, so the LLM also sees the parts it has to cover
+        self._context_prompt_template = PromptTemplate(CONTEXT_PROMPT + parts_instruction(parts))
+        if len(parts) == 1:
+            return super()._get_nodes(message)
+        # The whole question is searched too: a sub-question can lose a detail that the search needs
+        whole, *per_part = [super(RAGChatEngine, self)._get_nodes(query) for query in [message, *parts]]
+        return merge_results(parts, per_part, whole)
 
     def _get_response_synthesizer(self, chat_history: List[ChatMessage], streaming: bool = False):
         # The full history is still used above to rewrite follow-ups into standalone questions;
@@ -254,6 +275,7 @@ def build_chat_engine(
     llm: LLM,
     history: List[ChatMessage],
     condense_llm: Optional[LLM] = None,
+    decompose_llm: Optional[LLM] = None,
     document_ids: Optional[Sequence[int]] = None,
     system_prompt: str = "",
 ) -> RAGChatEngine:
@@ -270,6 +292,7 @@ def build_chat_engine(
         context_prompt=CONTEXT_PROMPT,
     )
     engine.condense_llm = condense_llm
+    engine.decompose_llm = decompose_llm
     engine.scope = scope
     engine.cancel_event = threading.Event()
     return engine
