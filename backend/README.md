@@ -452,6 +452,8 @@ A split question takes longer to answer: one extra model call (up to 3.5 s on an
 Some questions need one answer before the next search is possible: "Where was the author of X born?" first has to
 find out who wrote X. After the first search (`app/services/follow_up_search.py`):
 
+0. If the reranker is sure that a chunk answers the question (score of at least 0.98, `CLEAR_MATCH`; for a split
+   question, one for every part), nothing is checked and the answer is written right away.
 1. The model reads the excerpts and says whether a fact is missing. If so, it writes one search question for it,
    with the names it just read ("Where was Nikola Vaptsarov born?").
 2. That question goes through the normal search. Up to 4 new chunks are added, 10 in total at most; the weakest chunks
@@ -463,9 +465,14 @@ the API, and the log has it under `rag.follow_up`.
 
 **Effect** (2026-12-20, hybrid search and reranker on, `top_k` 4). On 12 hand-written chained questions about the `bg`
 documents, the needed fact was in the excerpts for 2 with one search and for 11 with the second one; average time went
-from 9.8 to 14.3 s. On 90 ordinary questions (30 per set) a second search ran for 4. The check itself runs for every
-question and takes about 4 s on an M5, part of which the answer gets back, because Ollama reuses its work on the
-excerpts when both prompts begin the same way.
+from 9.8 to 14.3 s.
+
+Checking every question made ordinary ones much slower, so the check is skipped after a clear match. At 0.98 all 12
+chained questions are still checked, against 10 of the 92 `bg`, 6 of the 124 `bg_wiki` and 24 of the 63 English
+questions. With the skip, 11 of the 12 chained questions were answered correctly, in two runs each, and the median
+time for 31 `bg` questions was 9.2 s (15.5 s when every question was checked, 7.4 s without splitting and second
+search). The threshold was chosen on these questions. A chained question whose first search scores above it gets no
+second search, and without the reranker every question is checked.
 
 ## Tests
 
@@ -750,7 +757,8 @@ One run per configuration, December 2026, `multilingual-e5-large`, answers by `q
   `bg`, so their effects can't be told apart. Correctness is unchanged within the noise. Faithfulness rose by about
   8 points on the hybrid run, but only 2 on run 3. A second search ran for 3 of the 92 questions, 28 were split.
 - That run is much slower: the median question took 17.3 s instead of 7.5 s. Two of its three new correctness failures
-  (bg-029, bg-wiki-011) say that a part is missing and then quote it from the excerpts.
+  (bg-029, bg-wiki-011) say that a part is missing and then quote it from the excerpts. The prompt and the check for a
+  missing fact were changed after this run (see "Second search"); the full set has not been judged again since.
 - Run 1 used the old chunks. Both eval accounts now hold chunks made with the current `CHUNK_SETTINGS`.
 
 ---

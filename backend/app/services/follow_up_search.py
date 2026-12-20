@@ -20,6 +20,9 @@ logger = logging.getLogger("rag.follow_up")
 MAX_FOLLOW_UP_CHUNKS = 4
 # Metadata key on a chunk that only the second round found: the query that found it
 FOLLOW_UP_KEY = "follow_up_query"
+# The reranker's score (0-1) from which a chunk is taken to answer the question, so nothing has to be checked.
+# Measured with the eval questions: see "Second search" in the README.
+CLEAR_MATCH = 0.98
 # Longest reply, in tokens: see MAX_REPLY_TOKENS in query_decomposition.py
 MAX_REPLY_TOKENS = 200
 
@@ -45,6 +48,15 @@ _SCHEMA = {
     "properties": {"missing": {"type": "string"}, "query": {"type": "string"}},
     "required": ["missing", "query"],
 }
+
+
+def has_clear_match(nodes: Sequence[NodeWithScore]) -> bool:
+    """
+    True if the reranker is sure that one of the chunks answers the question. The check for a missing fact costs
+    seconds, and for a question whose answer isn't in one place the reranker scores every chunk lower.
+    Without a reranker there is no such score, so it is always False.
+    """
+    return any(node.node.metadata.get("rerank_score", 0.0) >= CLEAR_MATCH for node in nodes)
 
 
 def follow_up_query(question: str, context: str, searched: Sequence[str], llm: LLM) -> Optional[str]:

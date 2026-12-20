@@ -9,7 +9,7 @@ from llama_index.core.schema import MetadataMode, NodeWithScore, TextNode
 from pydantic import PrivateAttr
 
 from app.services.chat_service import ANSWER_TOKENS, build_chat_engine, context_text, count_tokens, fit_to_budget
-from app.services.follow_up_search import FOLLOW_UP_KEY, MAX_FOLLOW_UP_CHUNKS, add_follow_up, follow_up_query
+from app.services.follow_up_search import CLEAR_MATCH, FOLLOW_UP_KEY, MAX_FOLLOW_UP_CHUNKS, add_follow_up, follow_up_query, has_clear_match
 
 QUESTION = "Къде е роден авторът на „Вяра“?"
 QUERY = "Къде е роден Никола Вапцаров?"
@@ -124,6 +124,30 @@ def test_engine_does_not_check_without_results():
     llm = FakeLLM("всичко", QUERY)
     build_chat_engine(FakeRetriever(lambda query: []), MockLLM(), [], follow_up_llm=llm)._get_nodes(QUESTION)
     assert llm.messages == []
+
+
+def test_clear_match_needs_one_high_reranker_score():
+    assert has_clear_match([node("a", rerank_score=0.2), node("b", rerank_score=CLEAR_MATCH)])
+    assert not has_clear_match([node("a", rerank_score=CLEAR_MATCH - 0.01)])
+    assert not has_clear_match([node("a")])  # no reranker: always check
+    assert not has_clear_match([])
+
+
+def test_engine_skips_the_check_after_a_clear_match():
+    llm = FakeLLM("родното място", QUERY)
+    retriever = FakeRetriever(lambda query: [node(query, rerank_score=0.999)])
+    build_chat_engine(retriever, MockLLM(), [], follow_up_llm=llm).chat(QUESTION)
+    assert retriever.queries == [QUESTION] and llm.messages == []
+
+
+@pytest.mark.parametrize("second_part, checks", [(0.999, 0), (0.3, 1)])
+def test_split_question_needs_a_clear_match_for_every_part(monkeypatch, second_part, checks):
+    monkeypatch.setattr("app.services.chat_service.decompose", lambda question, llm: ["част 1", "част 2"])
+    scores = {QUESTION: 0.1, "част 1": 0.999, "част 2": second_part}
+    llm = FakeLLM("", "")
+    retriever = FakeRetriever(lambda query: [node(query, rerank_score=scores[query])])
+    build_chat_engine(retriever, MockLLM(), [], decompose_llm=llm, follow_up_llm=llm).chat(QUESTION)
+    assert len(llm.messages) == checks
 
 
 class CountingLLM(MockLLM):

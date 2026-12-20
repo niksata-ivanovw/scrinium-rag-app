@@ -14,7 +14,7 @@ from llama_index.core.schema import MetadataMode, NodeWithScore, QueryBundle, Te
 from llama_index.core.utils import get_tokenizer
 
 from app.schemas.query import ChunkSource
-from app.services.follow_up_search import FOLLOW_UP_KEY, add_follow_up, follow_up_query
+from app.services.follow_up_search import FOLLOW_UP_KEY, add_follow_up, follow_up_query, has_clear_match
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K, rrf_fuse
 from app.services.query_decomposition import decompose, merge_results, parts_instruction
 from app.services.reranker import RERANK_CANDIDATES, Reranker
@@ -38,9 +38,12 @@ CONTEXT_PROMPT = CONTEXT_HEADER + """
 
 Instruction: Answer the user's latest question using ONLY facts stated in the excerpts above.
 Use the earlier conversation only to understand what the question refers to, never as a source of facts.
-If the question asks for several things, check each one separately: answer every part the excerpts support, and
-for each part they do not support, say explicitly that this part is not present in the selected documents.
-Never withhold a supported part because another part is missing, and never fill in a missing part yourself.
+If the question asks for several things, check each one separately and answer every part the excerpts support.
+A part is supported even if the excerpts word it differently, state it only briefly (in a list, a heading or
+brackets) or give it without details: then answer it plainly with what they say.
+Only if the excerpts say nothing about a part, say explicitly that this part is not present in the selected
+documents. Never call a part missing and then give it, never withhold a supported part because another one is
+missing, and never fill in a missing part yourself.
 If the excerpts support no part of the answer, say that the answer is not present in the selected documents.
 All this also holds for anything that was discussed earlier in the conversation."""
 
@@ -287,13 +290,15 @@ class RAGChatEngine(CondensePlusContextChatEngine):
         self._context_prompt_template = PromptTemplate(CONTEXT_PROMPT + parts_instruction(parts))
         if len(parts) == 1:
             nodes = super()._get_nodes(message)
+            clear = has_clear_match(nodes)
         else:
             # The whole question is searched too: a sub-question can lose a detail that the search needs
             whole, *per_part = [super(RAGChatEngine, self)._get_nodes(query) for query in [message, *parts]]
+            clear = all(has_clear_match(found) for found in per_part)  # before merging, which mixes the scores
             nodes = merge_results(parts, per_part, whole)
         budget = self._context_budget(message)
         nodes = fit_to_budget(nodes, budget)
-        if self.follow_up_llm and nodes:
+        if self.follow_up_llm and nodes and not clear:
             query = follow_up_query(
                 message, CONTEXT_HEADER.format(context_str=context_text(nodes)), [message, *parts], self.follow_up_llm
             )
