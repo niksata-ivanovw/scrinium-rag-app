@@ -270,7 +270,7 @@ export const en: Dictionary = {
       'How many excerpts from your documents the model receives. More excerpts give fuller context, but a slower and less focused answer.',
     hybrid: 'Hybrid search',
     hybridDesc:
-      'Searches by meaning and by exact words at the same time, and combines the results. Helps with names, numbers and rare terms. Words are matched only in the exact form used in the question.',
+      'Searches by meaning and by the words of the question at the same time, and combines the results. Helps with names, numbers and rare terms. Other forms of the same word are usually found too.',
     rerank: 'Rerank excerpts',
     rerankDesc:
       'A second model orders the excerpts found by how well they answer the question. The order is more accurate, but search is slower and uses more memory.',

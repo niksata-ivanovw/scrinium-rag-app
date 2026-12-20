@@ -76,14 +76,14 @@ def no_pgvector(monkeypatch):
     monkeypatch.setattr(retriever_module, "register_vector", lambda conn: None)
 
 
-def test_keyword_search_sends_or_query_with_user_and_document_filter():
+def test_keyword_search_sends_content_words_with_user_and_document_filter():
     pool = FakePool(rows=[(42, " text ", 0.7, {"file_name": "a.docx", "chunk_index": 3}, 0.25)])
     service = VectorRetrieverService(pool, FakeEmbed())
     hits = service.keyword_search("Кой е Христо Ботев?", user_id=5, top_k=20, document_ids=[3, 4])
 
     sql, params = pool.cursor.executed[0]
     assert sql is KEYWORD_SQL
-    assert params["query"] == "христо or ботев"
+    assert params["query"] == "христо ботев"
     assert params["user_id"] == 5 and params["ids"] == [3, 4] and params["top_k"] == 20
     assert pool.released == 1
 
@@ -93,8 +93,8 @@ def test_keyword_search_sends_or_query_with_user_and_document_filter():
     assert hit.metadata["keyword_score"] == 0.25
 
 
-def test_keyword_sql_uses_websearch_tsquery_simple_and_ts_rank_cd():
-    assert "websearch_to_tsquery('simple'" in KEYWORD_SQL
+def test_keyword_sql_uses_the_stemmed_query_and_ts_rank_cd():
+    assert "stemmed_tsquery(" in KEYWORD_SQL
     assert "ts_rank_cd(" in KEYWORD_SQL
     assert "content_tsv @@" in KEYWORD_SQL
     assert "d.user_id = %(user_id)s" in KEYWORD_SQL

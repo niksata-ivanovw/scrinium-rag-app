@@ -4,7 +4,8 @@ turning a question into a keyword query, and fusing ranked lists with Reciprocal
 
 Hybrid search runs two searches over the user's chunks:
   - the vector search (meaning: finds paraphrases and other word forms),
-  - a keyword search with Postgres full-text search (exact words: names, numbers, rare terms).
+  - a keyword search with Postgres full-text search (the question's own words: names, numbers, rare terms).
+    Words are stemmed in the database (migration 0008), so other forms of the same word match too.
 Their scores can't be compared (cosine similarity vs. ts_rank_cd), so the lists are fused by rank only.
 """
 import re
@@ -19,7 +20,7 @@ RRF_K = 60
 
 # Words of one letter ("и", "в", "a") match almost every chunk; they are dropped (numbers such as "4" are kept)
 MIN_WORD_LENGTH = 2
-# The most common function words in Bulgarian and English. The 'simple' configuration keeps every word,
+# The most common function words in Bulgarian and English. The index keeps every word,
 # and a question is full of these, so they would make the keyword search favour chunks that only share them.
 STOPWORDS = frozenset("""
     на от за се да не по са ли как кои кой коя кое какво какъв каква какви къде кога защо колко
@@ -33,11 +34,11 @@ STOPWORDS = frozenset("""
 
 def keyword_query(question: str) -> Optional[str]:
     """
-    The question as input for Postgres' websearch_to_tsquery: its content words joined with "or",
-    so a chunk matches if it contains ANY of them (ts_rank_cd then ranks chunks with more of them higher).
-    websearch_to_tsquery alone would require ALL words, and a natural-language question has words
-    that no single chunk contains. Operators the user may have typed (quotes, "-") are dropped, so the
-    result is always a valid query. None when nothing searchable is left.
+    The question's content words, separated by spaces: the input of the SQL function stemmed_tsquery
+    (migration 0008), which stems them and joins them with OR. So a chunk matches if it contains ANY of them
+    (ts_rank_cd then ranks chunks with more of them higher); a natural-language question has words that no
+    single chunk contains, so requiring all of them would find nothing. Operators the user may have typed
+    (quotes, "-") are dropped. None when nothing searchable is left.
     """
     words: List[str] = []
     seen = set()
@@ -47,7 +48,7 @@ def keyword_query(question: str) -> Optional[str]:
             continue
         seen.add(word)
         words.append(word)
-    return " or ".join(words) if words else None
+    return " ".join(words) if words else None
 
 
 def chunk_key(source: ChunkSource) -> Hashable:

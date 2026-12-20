@@ -373,7 +373,7 @@ question runs both:
 
 1. **Vector search**: the 20 chunks with the highest cosine similarity.
 2. **Keyword search**: PostgreSQL full-text search over `document_chunks.content_tsv`, a generated `tsvector`
-   column with a GIN index (migration `0007`). Up to 20 chunks, best `ts_rank_cd` first.
+   column of word stems with a GIN index (migrations `0007` and `0008`). Up to 20 chunks, best `ts_rank_cd` first.
 3. **Fusion**: Reciprocal Rank Fusion. Each chunk scores `1 / (60 + rank)` in each list it appears in, summed.
    Only ranks count, because cosine similarity and `ts_rank_cd` are on different scales. A chunk that both
    searches found usually comes first.
@@ -384,22 +384,37 @@ question runs both:
 Both searches only look at the user's own documents, and at the chat's selected documents if any.
 
 **Keyword query.** The question is lowercased and split into words. Very common Bulgarian and English words
-("на", "какво", "the", "what") and single letters are dropped; numbers are kept. The rest are joined with `or`
-and passed to `websearch_to_tsquery('simple', …)`, so a chunk matches if it contains any of them, and chunks
-with more of them rank higher. (Plain `websearch_to_tsquery` would require every word of the question.)
+("на", "какво", "the", "what") and single letters are dropped; numbers are kept. The rest go to the
+SQL function `stemmed_tsquery`, which stems them and joins them with OR, so a chunk matches if it contains any
+of them, and chunks with more of them rank higher.
 Operators typed in the question, such as quotes or `-`, are ignored.
 
-**Limits.** PostgreSQL has no Bulgarian stemmer, so the `simple` configuration is used: words only match in
-the same form ("закон" doesn't match "закона"). The vector search covers the other forms. Hybrid search is
-off by default until it has been evaluated on the datasets; run the evaluation with `--hybrid` to compare.
+**Stemming.** Chunks and questions are reduced to word stems, so "закона" also finds "законите" and "rule"
+finds "rules". PostgreSQL has no Bulgarian stemmer, so migration `0008` adds one as a SQL function (`stem_bg`,
+Savoy's light stemmer, the same rules as in Apache Lucene). Latin words use PostgreSQL's English stemmer;
+numbers and codes stay as they are. The stemmer handles nouns and adjectives, not verb forms, and misses some
+forms of words in -ия and -ие ("партия" / "партията").
 
-Migration `0007` fills `content_tsv` for the existing chunks while it runs (it rewrites `document_chunks`
-once), and PostgreSQL keeps it up to date for new chunks. No re-ingest is needed.
+Effect on finding the right passage (2026-12-20; questions whose source chunk could be located; number with
+it in the first 4 results, and mean reciprocal rank):
+
+| Question set | Hybrid, no stemming | Hybrid, stemming | Same, with reranker: none → stemming |
+|---|---|---|---|
+| `bg` (67) | 51, MRR 0.611 | 54, MRR 0.668 | 55 → 54 |
+| `bg_wiki` (104) | 80, MRR 0.687 | 80, MRR 0.706 | 85 → 84 |
+| `mini_wikipedia`, English (63) | 63, MRR 0.950 | 63, MRR 0.931 | 63 → 63 |
+
+So stemming orders Bulgarian results better when the reranker is off and changes almost nothing when it is on.
+Hybrid search is off by default.
+
+Migration `0008` replaces `content_tsv` and fills it for the existing chunks (it rewrites `document_chunks` once),
+and PostgreSQL keeps it up to date for new chunks. No re-ingest is needed. Apply it together with the code: the
+older code doesn't stem the question, so it would miss matches in the new column.
 
 ## Tests
 
-Unit tests for the keyword query, the fusion and the hybrid retriever. They need no database, models or
-Ollama:
+Unit tests for the keyword query, the fusion, the hybrid retriever and the stemmer. They need no models or
+Ollama. The stemmer tests need the database with migration `0008` and are skipped without it:
 
 ```bash
 python -m pytest tests
