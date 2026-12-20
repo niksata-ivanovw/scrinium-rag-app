@@ -1,3 +1,4 @@
+import logging
 import threading
 from typing import Generator, List, Optional, Sequence
 
@@ -9,13 +10,17 @@ from llama_index.core.base.llms.generic_utils import messages_to_history_str
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.prompts import PromptTemplate
-from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
+from llama_index.core.schema import MetadataMode, NodeWithScore, QueryBundle, TextNode
+from llama_index.core.utils import get_tokenizer
 
 from app.schemas.query import ChunkSource
+from app.services.follow_up_search import FOLLOW_UP_KEY, add_follow_up, follow_up_query
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K, rrf_fuse
 from app.services.query_decomposition import decompose, merge_results, parts_instruction
 from app.services.reranker import RERANK_CANDIDATES, Reranker
 from app.services.retriever import VectorRetrieverService
+
+logger = logging.getLogger("rag.chat")
 
 SYSTEM_PROMPT = (
     "You are a precise assistant. Answer the user's question SOLELY based on the provided context. "
@@ -24,9 +29,12 @@ SYSTEM_PROMPT = (
     "Answer in the language of the user's question."
 )
 
-CONTEXT_PROMPT = """Here are the relevant excerpts from the documents the user selected for this search:
+# Also the beginning of the prompt that checks what is missing (follow_up_search.py)
+CONTEXT_HEADER = """Here are the relevant excerpts from the documents the user selected for this search:
 
-{context_str}
+{context_str}"""
+
+CONTEXT_PROMPT = CONTEXT_HEADER + """
 
 Instruction: Answer the user's latest question using ONLY facts stated in the excerpts above.
 Use the earlier conversation only to understand what the question refers to, never as a source of facts.
@@ -210,10 +218,45 @@ def cancellable(tokens: Generator[str, None, None], cancel: threading.Event) -> 
         tokens.close()
 
 
+# Room kept free for the answer in the model's context window
+ANSWER_TOKENS = 1024
+
+
+def count_tokens(text: str) -> int:
+    """LlamaIndex's own count. For Bulgarian it is about a third higher than qwen's, so it errs on the safe side."""
+    return len(get_tokenizer()(text))
+
+
+def context_text(nodes: Sequence[NodeWithScore]) -> str:
+    """The excerpts as the answer prompt shows them."""
+    return "\n\n".join(node.node.get_content(MetadataMode.LLM) for node in nodes)
+
+
+def fit_to_budget(nodes: List[NodeWithScore], budget: int) -> List[NodeWithScore]:
+    """
+    Leaves out chunks until the rest fit in `budget` tokens, weakest first: from the end of the list, but before
+    the chunks of the second search, if there are any. At least one chunk stays. Without this, Ollama
+    would cut the beginning of a prompt that is too long, or LlamaIndex would split it over several LLM calls.
+    """
+    kept = list(nodes)
+    second = sum(FOLLOW_UP_KEY in n.node.metadata for n in kept)
+    while len(kept) > 1 and count_tokens(context_text(kept)) > budget:
+        first = len(kept) - second
+        if first > 1:
+            kept.pop(first - 1)
+        else:
+            kept.pop()
+            second = max(0, second - 1)
+    if len(kept) < len(nodes):
+        logger.info("%d of %d excerpts fit in the context window", len(kept), len(nodes))
+    return kept
+
+
 class RAGChatEngine(CondensePlusContextChatEngine):
     """
     CondensePlusContextChatEngine that can rewrite follow-up questions with a separate LLM, and split a
-    question that asks for several things into sub-questions that are searched one by one.
+    question that asks for several things into sub-questions that are searched one by one. After the search it
+    can run one more for a fact that is still missing.
 
     Rewriting a follow-up into a standalone question is a small task; running it on a
     reasoning ("thinking") model makes it take tens of seconds and can hit the request timeout.
@@ -222,6 +265,8 @@ class RAGChatEngine(CondensePlusContextChatEngine):
     condense_llm: Optional[LLM] = None
     # Splits questions into sub-questions (app/services/query_decomposition.py); None = search the question as it is
     decompose_llm: Optional[LLM] = None
+    # Writes the query of the second search (app/services/follow_up_search.py); None = search once
+    follow_up_llm: Optional[LLM] = None
     scope: Optional[List[int]] = None
     # Set it to stop a running stream_chat (e.g. the client disconnected)
     cancel_event: Optional[threading.Event] = None
@@ -241,10 +286,27 @@ class RAGChatEngine(CondensePlusContextChatEngine):
         # Runs before the answer prompt is built, so the LLM also sees the parts it has to cover
         self._context_prompt_template = PromptTemplate(CONTEXT_PROMPT + parts_instruction(parts))
         if len(parts) == 1:
-            return super()._get_nodes(message)
-        # The whole question is searched too: a sub-question can lose a detail that the search needs
-        whole, *per_part = [super(RAGChatEngine, self)._get_nodes(query) for query in [message, *parts]]
-        return merge_results(parts, per_part, whole)
+            nodes = super()._get_nodes(message)
+        else:
+            # The whole question is searched too: a sub-question can lose a detail that the search needs
+            whole, *per_part = [super(RAGChatEngine, self)._get_nodes(query) for query in [message, *parts]]
+            nodes = merge_results(parts, per_part, whole)
+        budget = self._context_budget(message)
+        nodes = fit_to_budget(nodes, budget)
+        if self.follow_up_llm and nodes:
+            query = follow_up_query(
+                message, CONTEXT_HEADER.format(context_str=context_text(nodes)), [message, *parts], self.follow_up_llm
+            )
+            if query:
+                found = super()._get_nodes(query)
+                nodes = fit_to_budget(add_follow_up(nodes, found, query), budget)
+        return nodes
+
+    def _context_budget(self, message: str) -> int:
+        """Tokens left for the excerpts after the instructions, the conversation, the question and the answer."""
+        history = "\n".join(str(m.content) for m in self._memory.get(input=message))
+        other = count_tokens("\n".join([self._context_prompt_template.template, self._system_prompt, history, message]))
+        return self._llm.metadata.context_window - ANSWER_TOKENS - other
 
     def _get_response_synthesizer(self, chat_history: List[ChatMessage], streaming: bool = False):
         # The full history is still used above to rewrite follow-ups into standalone questions;
@@ -276,6 +338,7 @@ def build_chat_engine(
     history: List[ChatMessage],
     condense_llm: Optional[LLM] = None,
     decompose_llm: Optional[LLM] = None,
+    follow_up_llm: Optional[LLM] = None,
     document_ids: Optional[Sequence[int]] = None,
     system_prompt: str = "",
 ) -> RAGChatEngine:
@@ -293,6 +356,7 @@ def build_chat_engine(
     )
     engine.condense_llm = condense_llm
     engine.decompose_llm = decompose_llm
+    engine.follow_up_llm = follow_up_llm
     engine.scope = scope
     engine.cancel_event = threading.Event()
     return engine

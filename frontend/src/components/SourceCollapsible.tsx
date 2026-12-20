@@ -47,6 +47,8 @@ export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources })
             const chunkIdx = source.chunk_index ?? (source.metadata?.chunk_index as number | undefined);
             // Only on questions that were split: the sub-questions this excerpt was found for
             const subQuestions = (source.metadata?.sub_questions as string[] | undefined) ?? [];
+            // Only on excerpts that the second search added: the query the model wrote for the missing fact
+            const followUpQuery = source.metadata?.follow_up_query as string | undefined;
             const scorePct = (source.similarity_score * 100).toFixed(1);
 
             return (
@@ -84,6 +86,13 @@ export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources })
                   <div className="source-section-info">
                     <span className="section-label">{t.sources.foundFor}</span>
                     <span>{subQuestions.join(' · ')}</span>
+                  </div>
+                )}
+
+                {followUpQuery && (
+                  <div className="source-section-info">
+                    <span className="section-label">{t.sources.secondSearch}</span>
+                    <span>{followUpQuery}</span>
                   </div>
                 )}
 

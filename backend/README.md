@@ -50,6 +50,7 @@ backend/
 │       ├── hybrid_search.py     # Keyword query from a question, Reciprocal Rank Fusion
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
 │       ├── query_decomposition.py # Splits multi-part questions, merges the results of each part
+│       ├── follow_up_search.py  # Second search for a fact the first one didn't find
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
 │       ├── chat_history.py      # Saved chats and their messages
 │       ├── user_settings.py     # Per-account settings
@@ -194,6 +195,7 @@ One more variable controls retrieval:
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `LLM_CONTEXT_WINDOW` | `8192` | Tokens the answer model can hold: instructions, conversation, excerpts and answer. Excerpts that don't fit are left out, weakest first. |
 | `RERANK_ENABLED` | `1` | `0` turns the reranker off: plain vector search, and about 1.2 GB less memory. |
 
 ### 4. Run the API
@@ -445,9 +447,29 @@ set, joined with "и"; number of pairs where the source passage of both halves w
 So part of the gain comes from giving the model more chunks. The pairs were split by hand here, not by the model.
 A split question takes longer to answer: one extra model call (up to 3.5 s on an M5), more searches and a longer prompt; about twice as long in our test.
 
+## Second search
+
+Some questions need one answer before the next search is possible: "Where was the author of X born?" first has to
+find out who wrote X. After the first search (`app/services/follow_up_search.py`):
+
+1. The model reads the excerpts and says whether a fact is missing. If so, it writes one search question for it,
+   with the names it just read ("Where was Nikola Vaptsarov born?").
+2. That question goes through the normal search. Up to 4 new chunks are added, 10 in total at most; the weakest chunks
+   of the first search make room.
+3. There is never a second extra round. If the check fails, the question is answered from the first search.
+
+The app shows the query under each source it found ("Found by a second search"), as `metadata.follow_up_query` in
+the API, and the log has it under `rag.follow_up`.
+
+**Effect** (2026-12-20, hybrid search and reranker on, `top_k` 4). On 12 hand-written chained questions about the `bg`
+documents, the needed fact was in the excerpts for 2 with one search and for 11 with the second one; average time went
+from 9.8 to 14.3 s. On 90 ordinary questions (30 per set) a second search ran for 4. The check itself runs for every
+question and takes about 4 s on an M5, part of which the answer gets back, because Ollama reuses its work on the
+excerpts when both prompts begin the same way.
+
 ## Tests
 
-Unit tests for the keyword query, the fusion, the hybrid retriever, question splitting and the stemmer. They need no models or
+Unit tests for the keyword query, the fusion, the hybrid retriever, question splitting, the second search and the stemmer. They need no models or
 Ollama. The stemmer tests need the database with migration `0008` and are skipped without it:
 
 ```bash
@@ -681,6 +703,7 @@ Without `--rerank` the runner uses plain vector search, as the app did before th
 | `--candidates N` | With `--rerank`: the least number of chunks the reranker chooses from (default 8); 2 × `--top-k` if that is more. |
 | `--hybrid` | Hybrid search (vector + keyword, fused with RRF), as the app's Hybrid search setting. |
 | `--decompose` | Split questions that ask for several things, as the app always does. |
+| `--follow-up` | Search a second time for a missing fact, as the app always does. |
 | `--label TEXT` | Added to the run name, for example `rerank` gives `baseline-bg-rerank`. |
 | `--predict-only` | Answer the questions without judging them. |
 | `--experiment NAME` | MLflow experiment (default `rag-baseline`). |

@@ -123,6 +123,7 @@ export const en: Dictionary = {
     similarity: 'similarity',
     section: 'Section:',
     foundFor: 'Found for:',
+    secondSearch: 'Found by a second search:',
   },
 
   upload: {

@@ -121,6 +121,7 @@ export const bg = {
     similarity: 'сходство',
     section: 'Раздел:',
     foundFor: 'Намерен за:',
+    secondSearch: 'Намерен при второ търсене:',
   },
 
   upload: {

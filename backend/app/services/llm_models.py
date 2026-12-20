@@ -43,8 +43,16 @@ def is_embedding_model(name: str, family: str = "") -> bool:
     return family.lower() in _EMBEDDING_FAMILIES or any(part in lowered for part in _EMBEDDING_NAME_PARTS)
 
 
+# Tokens the model can hold: instructions, conversation, excerpts and answer together. Without a value LlamaIndex asks
+# for the model's maximum (262,144 for qwen3.5:9b), and Ollama reserves memory for it. chat_service trims the
+# excerpts to fit. Every call has to use the same value, because Ollama reloads the model when it changes.
+CONTEXT_WINDOW = int(os.getenv("LLM_CONTEXT_WINDOW", "8192"))
+
+
 def make_llm(model: str) -> Ollama:
-    return Ollama(model=model, base_url=OLLAMA_URL, request_timeout=120.0, thinking=False)
+    return Ollama(
+        model=model, base_url=OLLAMA_URL, request_timeout=120.0, thinking=False, context_window=CONTEXT_WINDOW
+    )
 
 
 def list_installed() -> List[InstalledModel]:

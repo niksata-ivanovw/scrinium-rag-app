@@ -61,7 +61,6 @@ import ollama
 import pandas as pd
 import torch
 from llama_index.core.schema import MetadataMode
-from llama_index.llms.ollama import Ollama
 
 from app.dependencies import DatabasePool
 from app.services.chat_service import HybridRetriever, PgVectorRetriever, build_chat_engine, rerank_candidates
@@ -69,6 +68,7 @@ from app.services.embeddings import EMBED_MODEL, build_embed_model
 from app.services.ingestion_service import CHUNK_SETTINGS
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K
 from app.services.reranker import RERANK_CANDIDATES, RERANK_MODEL, build_reranker
+from app.services.llm_models import CONTEXT_WINDOW, make_llm
 from app.services.retriever import VectorRetrieverService
 from eval_accounts import ACCOUNTS
 
@@ -156,9 +156,10 @@ class Pipeline:
     """The app's chat engine for one account: single turn, all of the account's documents."""
 
     def __init__(self, user_id: int, top_k: int, rerank: bool = False, candidates: int = RERANK_CANDIDATES,
-                 hybrid: bool = False, decompose: bool = False):
+                 hybrid: bool = False, decompose: bool = False, follow_up: bool = False):
         self.user_id = user_id
         self.decompose = decompose
+        self.follow_up = follow_up
         # As the app's "hybrid search" setting: vector + keyword search fused with RRF before the reranker
         self.retriever_class = HybridRetriever if hybrid else PgVectorRetriever
         self.top_k = top_k
@@ -167,14 +168,15 @@ class Pipeline:
         # As in the app (app/main.py): the search fetches `candidates` chunks, the reranker keeps top_k
         self.reranker = build_reranker() if rerank else None
         # Same settings as the app's startup (app/main.py); temperature is left unset there too
-        self.llm = Ollama(model=LLM_MODEL, base_url=OLLAMA_URL, request_timeout=120.0, thinking=False)
+        self.llm = make_llm(LLM_MODEL)
 
     @mlflow.trace(name="predict")
     def predict(self, question: str) -> dict:
         retriever = self.retriever_class(self.retriever_service, user_id=self.user_id, top_k=self.top_k,
                                       reranker=self.reranker, candidates=self.candidates)
         engine = build_chat_engine(retriever, self.llm, history=[], condense_llm=self.llm,
-                                   decompose_llm=self.llm if self.decompose else None)
+                                   decompose_llm=self.llm if self.decompose else None,
+                                   follow_up_llm=self.llm if self.follow_up else None)
         response = engine.chat(question)
         return {
             "answer": response.response,
@@ -383,7 +385,7 @@ def run(args):
             raise SystemExit(f"Not every id was found once in the {args.dataset} questions: {wanted}")
     user_id, corpus = find_corpus(eval_email(args.dataset))
     unexpected = check_corpus(args.dataset, corpus, questions)
-    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid, args.decompose)
+    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid, args.decompose, args.follow_up)
 
     if args.predict_only:
         run_type, judge_name = "predict-only", "none"
@@ -412,6 +414,8 @@ def run(args):
             "top_k": args.top_k,  # chunks the LLM gets
             "reranker": RERANK_MODEL if args.rerank else "none",
             "retrieval": f"hybrid (vector + keyword, RRF k={RRF_K}, {HYBRID_CANDIDATES} each)" if args.hybrid else "vector",
+            "llm_context_window": CONTEXT_WINDOW,
+            "second_search": "yes" if args.follow_up else "no",
             "query_decomposition": "yes" if args.decompose else "no",
             "retrieval_candidates": rerank_candidates(args.top_k, args.candidates) if args.rerank else args.top_k,
             # The settings in the code now. Re-ingest after changing them (scripts/reingest.py),
@@ -487,6 +491,8 @@ def main():
                         help="hybrid search (vector + keyword, fused with RRF), as the app's hybrid search setting")
     parser.add_argument("--decompose", action="store_true",
                         help="split questions that ask for several things into sub-questions, as the app does")
+    parser.add_argument("--follow-up", action="store_true",
+                        help="search once more for a fact the first search didn't find, as the app does")
     parser.add_argument("--label", default="", help="added to the run name, e.g. chunk-overlap")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions (pilot)")
     parser.add_argument("--ids", help="only these question ids, comma-separated (pilot)")

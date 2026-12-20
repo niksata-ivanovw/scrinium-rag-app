@@ -94,7 +94,8 @@ def decompose(question: str, llm: LLM) -> List[str]:
     return parts
 
 
-def _key(node: NodeWithScore):
+def chunk_key(node: NodeWithScore):
+    """What makes two results the same chunk."""
     meta = node.node.metadata
     return meta.get("file_name"), meta.get("chunk_index"), node.node.get_content()
 
@@ -117,7 +118,7 @@ def merge_results(
     for rank in range(max(len(nodes) for _, nodes in searches)):
         for part, nodes in searches:
             if rank < len(nodes):
-                key = _key(nodes[rank])
+                key = chunk_key(nodes[rank])
                 merged.setdefault(key, nodes[rank])
                 found_for.setdefault(key, [])
                 if part is not None:
