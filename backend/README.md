@@ -477,7 +477,8 @@ second search, and without the reranker every question is checked.
 ## Text around a match and numbered sources
 
 - **Neighbouring chunks** (`app/services/neighbours.py`, `--neighbours`): the chunks right before and after the
-  2 best results are added around them, in document order, for facts that sit in the next chunk.
+  2 best results are added around them, in document order, for facts that sit in the next chunk. Off in the app since
+  2026-12-21, because it didn't help on the hard set below (`neighbours=False` in `app/routers/query.py`).
 - **Numbered sources** (`--cite`): each excerpt starts with `[1]`, `[2]`, ... and the answer cites them. The app shows
   every number as a button that opens and highlights that source.
 
