@@ -474,6 +474,34 @@ time for 31 `bg` questions was 9.2 s (15.5 s when every question was checked, 7.
 search). The threshold was chosen on these questions. A chained question whose first search scores above it gets no
 second search, and without the reranker every question is checked.
 
+## Text around a match and numbered sources
+
+- **Neighbouring chunks** (`app/services/neighbours.py`, `--neighbours`): the chunks right before and after the
+  2 best results are added around them, in document order, for facts that sit in the next chunk.
+- **Numbered sources** (`--cite`): each excerpt starts with `[1]`, `[2]`, ... and the answer cites them. The app shows
+  every number as a button that opens and highlights that source.
+
+## Hard question set (`bg_hard`)
+
+60 hand-written questions about the `bg` documents, with answers checked against the text, in four kinds of 15:
+chained (the second fact depends on the first), multi-part, questions that describe their subject instead of naming it,
+and questions the documents don't answer. They are in `evaluation/datasets/bg_hard/questions.jsonl` (local only, like
+the other sets) and use the `bg` account (`SHARED_DOCUMENTS` in `evaluation/eval_accounts.py`).
+
+Correct answers, 2026-12-21, hybrid search, reranker, `top_k` 4, judged by `gemma4:12b`:
+
+| Run | Chained | Multi-part | Unnamed subject | No answer | All | Faithfulness | Median time |
+|---|---|---|---|---|---|---|---|
+| `baseline-bg_hard-hybrid-rerank` | 2/15 | 10/15 | 15/15 | 15/15 | 0.70 | 0.97 | 7.9 s |
+| `baseline-bg_hard-app-now` (`--decompose --follow-up`) | 8/15 | 15/15 | 15/15 | 15/15 | 0.88 | 0.97 | 11.6 s |
+| `baseline-bg_hard-app-neighbours` (plus `--neighbours`) | 7/15 | 15/15 | 15/15 | 14/15 | 0.85 | 0.95 | 17.3 s |
+| `baseline-bg_hard-app-neighbours-cite` (plus `--cite`) | 7/15 | 15/15 | 13/15 | 15/15 | 0.83 | 0.93 | 15.7 s |
+
+- Splitting and the second search help a lot on this set. The neighbouring chunks and the numbered sources don't
+  change the score beyond noise (one question is 1.7 points).
+- The check for a missing fact is skipped after a clear match (`CLEAR_MATCH`). That skipped 6 of the 15 chained
+  questions, because the reranker is sure about the first step, and 5 of those 6 were wrong. Of the 9 checked, 7 were right.
+
 ## Tests
 
 Unit tests for the keyword query, the fusion, the hybrid retriever, question splitting, the second search and the stemmer. They need no models or
