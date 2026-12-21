@@ -124,6 +124,8 @@ export const en: Dictionary = {
     section: 'Section:',
     foundFor: 'Found for:',
     secondSearch: 'Found by a second search:',
+    neighbourOf: (chunk) => `Added as the text around chunk #${chunk}`,
+    citeTitle: (n) => `Show source ${n}`,
   },
 
   upload: {

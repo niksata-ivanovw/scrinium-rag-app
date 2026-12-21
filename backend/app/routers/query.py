@@ -69,6 +69,8 @@ def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, d
         condense_llm=condense_llm,
         decompose_llm=condense_llm,
         follow_up_llm=condense_llm,
+        neighbours=True,
+        cite_sources=True,
         document_ids=request.document_ids,
         system_prompt=settings.system_prompt,
     )

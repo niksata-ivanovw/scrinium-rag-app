@@ -16,7 +16,8 @@ from llama_index.core.utils import get_tokenizer
 from app.schemas.query import ChunkSource
 from app.services.follow_up_search import FOLLOW_UP_KEY, add_follow_up, follow_up_query, has_clear_match
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K, rrf_fuse
-from app.services.query_decomposition import decompose, merge_results, parts_instruction
+from app.services.neighbours import add_neighbours
+from app.services.query_decomposition import MAX_MERGED_CHUNKS, decompose, merge_results, parts_instruction
 from app.services.reranker import RERANK_CANDIDATES, Reranker
 from app.services.retriever import VectorRetrieverService
 
@@ -46,6 +47,18 @@ documents. Never call a part missing and then give it, never withhold a supporte
 missing, and never fill in a missing part yourself.
 If the excerpts support no part of the answer, say that the answer is not present in the selected documents.
 All this also holds for anything that was discussed earlier in the conversation."""
+
+# Added to CONTEXT_PROMPT when the answer cites its sources. The app shows each number as a link to that excerpt.
+CITATION_INSTRUCTION = """
+Each excerpt begins with its number in square brackets. After each sentence or list item that uses an excerpt,
+write that excerpt's number in square brackets, for example [2] or [1][3]. Cite only excerpts that state what the
+sentence says. Do not cite anything for a part that is missing, and do not list the sources at the end."""
+
+
+def number_excerpts(nodes: Sequence[NodeWithScore]) -> None:
+    """Puts [1], [2], ... before each excerpt as the LLM sees it, in the order of `nodes` (and of the app's sources)."""
+    for number, node in enumerate(nodes, start=1):
+        node.node.text_template = f"[{number}]\n{{metadata_str}}\n\n{{content}}"
 
 
 def system_prompt_for(custom_prompt: str = "") -> str:
@@ -133,6 +146,10 @@ class PgVectorRetriever(BaseRetriever):
             sources = self._reranker.rerank(query_bundle.query_str, sources, self._top_k)
         return sources_to_nodes(sources)
 
+    def chunks_at(self, positions) -> List[NodeWithScore]:
+        """The chunks at (document id, chunk_index) positions, for app/services/neighbours.py."""
+        return sources_to_nodes(self._service.chunks_at(self._user_id, positions))
+
 
 # Scores that hybrid search adds to a chunk's metadata: shown in the app, but not given to the LLM
 _HYBRID_SCORE_KEYS = ["rrf_score", "keyword_score"]
@@ -192,6 +209,10 @@ class HybridRetriever(BaseRetriever):
         else:
             sources = fused[: self._top_k]
         return sources_to_nodes(sources)
+
+    def chunks_at(self, positions) -> List[NodeWithScore]:
+        """The chunks at (document id, chunk_index) positions, for app/services/neighbours.py."""
+        return sources_to_nodes(self._service.chunks_at(self._user_id, positions))
 
 
 def node_to_source(node: NodeWithScore) -> ChunkSource:
@@ -270,6 +291,10 @@ class RAGChatEngine(CondensePlusContextChatEngine):
     decompose_llm: Optional[LLM] = None
     # Writes the query of the second search (app/services/follow_up_search.py); None = search once
     follow_up_llm: Optional[LLM] = None
+    # Add the chunks before and after the best results (app/services/neighbours.py)
+    neighbours: bool = False
+    # Number the excerpts and tell the LLM to cite them, as [1], [2], ...
+    cite_sources: bool = False
     scope: Optional[List[int]] = None
     # Set it to stop a running stream_chat (e.g. the client disconnected)
     cancel_event: Optional[threading.Event] = None
@@ -287,7 +312,8 @@ class RAGChatEngine(CondensePlusContextChatEngine):
         # `message` is the standalone question: a follow-up was already rewritten
         parts = decompose(message, self.decompose_llm) if self.decompose_llm else [message]
         # Runs before the answer prompt is built, so the LLM also sees the parts it has to cover
-        self._context_prompt_template = PromptTemplate(CONTEXT_PROMPT + parts_instruction(parts))
+        citations = CITATION_INSTRUCTION if self.cite_sources else ""
+        self._context_prompt_template = PromptTemplate(CONTEXT_PROMPT + citations + parts_instruction(parts))
         if len(parts) == 1:
             nodes = super()._get_nodes(message)
             clear = has_clear_match(nodes)
@@ -296,15 +322,23 @@ class RAGChatEngine(CondensePlusContextChatEngine):
             whole, *per_part = [super(RAGChatEngine, self)._get_nodes(query) for query in [message, *parts]]
             clear = all(has_clear_match(found) for found in per_part)  # before merging, which mixes the scores
             nodes = merge_results(parts, per_part, whole)
+        if self.neighbours and hasattr(self._retriever, "chunks_at"):
+            nodes = add_neighbours(nodes, self._retriever.chunks_at)[:MAX_MERGED_CHUNKS]
         budget = self._context_budget(message)
-        nodes = fit_to_budget(nodes, budget)
+        nodes = self._numbered(fit_to_budget(nodes, budget))
         if self.follow_up_llm and nodes and not clear:
             query = follow_up_query(
                 message, CONTEXT_HEADER.format(context_str=context_text(nodes)), [message, *parts], self.follow_up_llm
             )
             if query:
                 found = super()._get_nodes(query)
-                nodes = fit_to_budget(add_follow_up(nodes, found, query), budget)
+                nodes = self._numbered(fit_to_budget(add_follow_up(nodes, found, query), budget))
+        return nodes
+
+    def _numbered(self, nodes: List[NodeWithScore]) -> List[NodeWithScore]:
+        # Numbered before the check for a missing fact too, so its prompt begins like the answer's (Ollama's cache)
+        if self.cite_sources:
+            number_excerpts(nodes)
         return nodes
 
     def _context_budget(self, message: str) -> int:
@@ -344,6 +378,8 @@ def build_chat_engine(
     condense_llm: Optional[LLM] = None,
     decompose_llm: Optional[LLM] = None,
     follow_up_llm: Optional[LLM] = None,
+    neighbours: bool = False,
+    cite_sources: bool = False,
     document_ids: Optional[Sequence[int]] = None,
     system_prompt: str = "",
 ) -> RAGChatEngine:
@@ -362,6 +398,8 @@ def build_chat_engine(
     engine.condense_llm = condense_llm
     engine.decompose_llm = decompose_llm
     engine.follow_up_llm = follow_up_llm
+    engine.neighbours = neighbours
+    engine.cite_sources = cite_sources
     engine.scope = scope
     engine.cancel_event = threading.Event()
     return engine

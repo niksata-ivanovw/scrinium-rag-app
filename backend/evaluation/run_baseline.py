@@ -70,7 +70,7 @@ from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K
 from app.services.reranker import RERANK_CANDIDATES, RERANK_MODEL, build_reranker
 from app.services.llm_models import CONTEXT_WINDOW, make_llm
 from app.services.retriever import VectorRetrieverService
-from eval_accounts import ACCOUNTS
+from eval_accounts import ACCOUNTS, SHARED_DOCUMENTS
 
 
 LLM_MODEL = "qwen3.5:9b"
@@ -101,6 +101,7 @@ def load_questions(dataset: str, limit: int | None) -> list[dict]:
 
 def eval_email(dataset: str) -> str:
     """No fallback to another dataset's account: the run would search the wrong documents."""
+    dataset = SHARED_DOCUMENTS.get(dataset, dataset)
     if dataset not in ACCOUNTS:
         raise SystemExit(f"No eval account for {dataset!r}. Add it to evaluation/eval_accounts.py.")
     variable = f"EVAL_USER_EMAIL{ACCOUNTS[dataset][1]}"
@@ -143,7 +144,7 @@ def check_corpus(dataset: str, corpus: dict[str, int], questions: list[dict]) ->
     missing = sorted({f for q in questions for f in gold_files_of(q) if not corpus.get(f)})
     if missing:
         raise SystemExit(f"Gold files not ingested for the {dataset} eval account: {missing}")
-    folder = ROOT / "eval_documents" / dataset
+    folder = ROOT / "eval_documents" / SHARED_DOCUMENTS.get(dataset, dataset)
     expected = {p.name for p in folder.iterdir()} if folder.is_dir() else set()
     unexpected = sorted(set(corpus) - expected)
     if unexpected:
@@ -156,8 +157,11 @@ class Pipeline:
     """The app's chat engine for one account: single turn, all of the account's documents."""
 
     def __init__(self, user_id: int, top_k: int, rerank: bool = False, candidates: int = RERANK_CANDIDATES,
-                 hybrid: bool = False, decompose: bool = False, follow_up: bool = False):
+                 hybrid: bool = False, decompose: bool = False, follow_up: bool = False, neighbours: bool = False,
+                 cite: bool = False):
         self.user_id = user_id
+        self.neighbours = neighbours
+        self.cite = cite
         self.decompose = decompose
         self.follow_up = follow_up
         # As the app's "hybrid search" setting: vector + keyword search fused with RRF before the reranker
@@ -176,7 +180,8 @@ class Pipeline:
                                       reranker=self.reranker, candidates=self.candidates)
         engine = build_chat_engine(retriever, self.llm, history=[], condense_llm=self.llm,
                                    decompose_llm=self.llm if self.decompose else None,
-                                   follow_up_llm=self.llm if self.follow_up else None)
+                                   follow_up_llm=self.llm if self.follow_up else None,
+                                   neighbours=self.neighbours, cite_sources=self.cite)
         response = engine.chat(question)
         return {
             "answer": response.response,
@@ -385,7 +390,8 @@ def run(args):
             raise SystemExit(f"Not every id was found once in the {args.dataset} questions: {wanted}")
     user_id, corpus = find_corpus(eval_email(args.dataset))
     unexpected = check_corpus(args.dataset, corpus, questions)
-    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid, args.decompose, args.follow_up)
+    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid, args.decompose, args.follow_up,
+                        args.neighbours, args.cite)
 
     if args.predict_only:
         run_type, judge_name = "predict-only", "none"
@@ -417,6 +423,8 @@ def run(args):
             "llm_context_window": CONTEXT_WINDOW,
             "second_search": "yes" if args.follow_up else "no",
             "query_decomposition": "yes" if args.decompose else "no",
+            "neighbour_chunks": "yes" if args.neighbours else "no",
+            "cited_sources": "yes" if args.cite else "no",
             "retrieval_candidates": rerank_candidates(args.top_k, args.candidates) if args.rerank else args.top_k,
             # The settings in the code now. Re-ingest after changing them (scripts/reingest.py),
             # or the stored chunks don't match what is logged here.
@@ -493,6 +501,9 @@ def main():
                         help="split questions that ask for several things into sub-questions, as the app does")
     parser.add_argument("--follow-up", action="store_true",
                         help="search once more for a fact the first search didn't find, as the app does")
+    parser.add_argument("--neighbours", action="store_true",
+                        help="add the chunks before and after the best results, as the app does")
+    parser.add_argument("--cite", action="store_true", help="number the excerpts and cite them in the answer, as the app does")
     parser.add_argument("--label", default="", help="added to the run name, e.g. chunk-overlap")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions (pilot)")
     parser.add_argument("--ids", help="only these question ids, comma-separated (pilot)")

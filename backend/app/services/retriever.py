@@ -39,6 +39,16 @@ KEYWORD_SQL = """
     LIMIT %(top_k)s;
 """
 
+# The chunks at given positions: (document id, chunk_index) pairs, only in `user_id`'s documents
+CHUNKS_AT_SQL = """
+    SELECT c.id, c.content, 0.0 AS similarity_score, c.metadata
+    FROM document_chunks c
+    JOIN documents d ON d.id = c.document_id
+    JOIN unnest(%(docs)s::bigint[], %(indexes)s::int[]) AS wanted(doc, idx)
+      ON c.document_id = wanted.doc AND (c.metadata->>'chunk_index')::int = wanted.idx
+    WHERE d.user_id = %(user_id)s;
+"""
+
 
 def _to_source(row) -> ChunkSource:
     chunk_id, content, score, meta = row[0], row[1].strip(), float(row[2]), row[3] or {}
@@ -123,6 +133,16 @@ class VectorRetrieverService:
             "vec": vec,
             "query": query,
             "top_k": top_k,
+        })
+
+    def chunks_at(self, user_id: int, positions) -> List[ChunkSource]:
+        """The chunks at these (document id, chunk_index) positions, in any order; positions that don't exist are skipped."""
+        if not positions:
+            return []
+        return self._run(CHUNKS_AT_SQL, {
+            "user_id": user_id,
+            "docs": [doc for doc, _ in positions],
+            "indexes": [index for _, index in positions],
         })
 
     def hybrid_search(

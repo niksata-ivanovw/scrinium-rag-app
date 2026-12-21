@@ -1,15 +1,31 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, FileText, Bookmark, Percent } from 'lucide-react';
 import type { ChunkSource } from '../types';
 import { useT } from '../i18n';
 
 interface SourceCollapsibleProps {
   sources: ChunkSource[];
+  /** A source the answer cites ([1] is the first), to open and scroll to; changes each time a citation is clicked */
+  focus?: { number: number; at: number } | null;
 }
 
-export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources }) => {
+export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources, focus }) => {
   const [isOpen, setIsOpen] = useState(false);
+  const cards = useRef<(HTMLDivElement | null)[]>([]);
   const t = useT();
+
+  // A new citation click opens the list (adjusting state while rendering, as React recommends for prop changes)
+  const [seenFocus, setSeenFocus] = useState(focus);
+  if (focus !== seenFocus) {
+    setSeenFocus(focus);
+    if (focus) setIsOpen(true);
+  }
+
+  useEffect(() => {
+    if (!focus) return;
+    // After the cards are rendered
+    requestAnimationFrame(() => cards.current[focus.number - 1]?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+  }, [focus]);
 
   if (!sources || sources.length === 0) return null;
 
@@ -49,12 +65,20 @@ export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources })
             const subQuestions = (source.metadata?.sub_questions as string[] | undefined) ?? [];
             // Only on excerpts that the second search added: the query the model wrote for the missing fact
             const followUpQuery = source.metadata?.follow_up_query as string | undefined;
+            // Only on chunks added because they come right before or after a found one: that chunk's number
+            const neighbourOf = source.metadata?.neighbour_of as number | undefined;
             const scorePct = (source.similarity_score * 100).toFixed(1);
+            const focused = focus?.number === idx + 1;
 
             return (
-              <div key={idx} className="source-card">
+              <div
+                key={idx}
+                ref={(el) => { cards.current[idx] = el; }}
+                className={`source-card ${focused ? 'source-card-focused' : ''}`}
+              >
                 <div className="source-card-header">
                   <div className="source-doc-info">
+                    <span className="source-number">{idx + 1}</span>
                     <FileText size={14} className="source-doc-icon" />
                     <span className="source-doc-name" title={fileName}>
                       {fileName}
@@ -67,10 +91,12 @@ export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources })
                     )}
                   </div>
 
-                  <div className="source-score-badge" title={t.sources.scoreTitle}>
-                    <Percent size={11} />
-                    <span>{scorePct}% {t.sources.similarity}</span>
-                  </div>
+                  {neighbourOf === undefined && (
+                    <div className="source-score-badge" title={t.sources.scoreTitle}>
+                      <Percent size={11} />
+                      <span>{scorePct}% {t.sources.similarity}</span>
+                    </div>
+                  )}
                 </div>
 
                 {section && (
@@ -86,6 +112,12 @@ export const SourceCollapsible: React.FC<SourceCollapsibleProps> = ({ sources })
                   <div className="source-section-info">
                     <span className="section-label">{t.sources.foundFor}</span>
                     <span>{subQuestions.join(' · ')}</span>
+                  </div>
+                )}
+
+                {neighbourOf !== undefined && (
+                  <div className="source-section-info">
+                    <span className="section-label">{t.sources.neighbourOf(neighbourOf)}</span>
                   </div>
                 )}
 

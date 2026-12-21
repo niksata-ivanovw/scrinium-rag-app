@@ -7,3 +7,8 @@ ACCOUNTS = {
     "mini_wikipedia": ("eval-bench@example.com", ""),
     "bg": ("eval-bench-bg@example.com", "_BG"),
 }
+
+# Question sets that search another set's account and documents: hand-written questions about the same documents
+SHARED_DOCUMENTS = {
+    "bg_hard": "bg",
+}

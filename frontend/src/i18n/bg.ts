@@ -122,6 +122,8 @@ export const bg = {
     section: 'Раздел:',
     foundFor: 'Намерен за:',
     secondSearch: 'Намерен при второ търсене:',
+    neighbourOf: (chunk: number) => `Добавен като текст около откъс #${chunk}`,
+    citeTitle: (n: number) => `Покажи източник ${n}`,
   },
 
   upload: {
