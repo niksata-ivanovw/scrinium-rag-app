@@ -222,3 +222,9 @@ export interface StatisticsResponse {
   usage: UsageStats;
   evaluation: EvalStats;
 }
+
+/** GET /suggestions: questions for a new chat, written from the user's documents */
+export interface SuggestionsResponse {
+  status: 'ready' | 'no_documents' | 'unavailable';
+  questions: { question: string; document_id: number }[];
+}

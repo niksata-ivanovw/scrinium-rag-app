@@ -17,7 +17,7 @@ from app.services.storage_service import MinioStorageService
 sys.path.append(str(Path(__file__).resolve().parent))
 
 from app.dependencies import DatabasePool
-from app.routers import auth, query, sessions, settings, statistics, upload, documents
+from app.routers import auth, query, sessions, settings, statistics, suggestions, upload, documents
 
 
 logging.basicConfig(
@@ -78,6 +78,7 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(query.router)
 app.include_router(sessions.router)
+app.include_router(suggestions.router)
 app.include_router(settings.router)
 app.include_router(statistics.router)
 app.include_router(upload.router)
