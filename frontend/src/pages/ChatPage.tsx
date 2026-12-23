@@ -3,8 +3,9 @@ import { useRag } from '../context/useRag';
 import { ChatMessageItem } from '../components/ChatMessageItem';
 import { ChatInput } from '../components/ChatInput';
 import { ScopeSelector } from '../components/ScopeSelector';
+import { SuggestedQuestions } from '../components/SuggestedQuestions';
 import { ConfirmModal } from '../components/ConfirmModal';
-import { Trash2, FileSearch, RotateCcw, ArrowUpRight, ArrowDown } from 'lucide-react';
+import { Trash2, FileSearch, RotateCcw, ArrowDown } from 'lucide-react';
 import { useT } from '../i18n';
 import { chatTitle } from '../i18n/chatTitle';
 
@@ -16,7 +17,6 @@ export const ChatPage: React.FC = () => {
   const {
     messages,
     isQuerying,
-    sendMessage,
     lastQuestion,
     regenerateLastAnswer,
     sessions,
@@ -118,14 +118,8 @@ export const ChatPage: React.FC = () => {
               <p className="welcome-desc">
                 {t.chat.welcomeText}
               </p>
-              <div className="prompt-grid">
-                {t.chat.samplePrompts.map((prompt) => (
-                  <button key={prompt} type="button" className="prompt-card" onClick={() => sendMessage(prompt)}>
-                    <span>{prompt}</span>
-                    <ArrowUpRight size={16} />
-                  </button>
-                ))}
-              </div>
+              {/* only a new chat: an existing one is also empty for a moment, while its messages load */}
+              {activeSessionId === null && <SuggestedQuestions />}
             </div>
           ) : (
             <div className="chat-thread">

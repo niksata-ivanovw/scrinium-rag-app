@@ -164,11 +164,13 @@ export const en: Dictionary = {
   },
 
   chat: {
-    samplePrompts: [
-      'What do the hands and hair symbolise in Fotev?',
-      'When was Debelyanov’s elegy written?',
-      'What are the main motifs and themes in the text?',
+    generalPrompts: [
+      'What are the main topics in the documents?',
+      'What are the most important facts in the documents?',
+      'Which people and places do the documents mention?',
     ],
+    promptsLoading: 'Preparing questions about your documents…',
+    uploadFirst: 'Upload your first document to get questions about it',
     delete: 'Delete chat',
     welcomeTitle: 'Ask about your documents',
     welcomeText: 'The assistant searches your uploaded documents and shows the excerpts it relies on.',

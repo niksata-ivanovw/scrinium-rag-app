@@ -37,7 +37,7 @@ backend/
 │   ├── main.py                  # Entry point: startup and shutdown, CORS, routers, /health
 │   ├── dependencies.py          # Database settings, connection pool, shared dependencies
 │   ├── security.py              # Reads the JWT and loads the current user
-│   ├── routers/                 # auth, documents, upload, query, sessions, settings, statistics
+│   ├── routers/                 # auth, documents, upload, query, sessions, settings, statistics, suggestions
 │   ├── schemas/                 # Pydantic request and response models
 │   └── services/
 │       ├── parsers/             # DOCX and PDF parsers
@@ -51,6 +51,7 @@ backend/
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
 │       ├── chat_history.py      # Saved chats and their messages
+│       ├── suggested_questions.py  # Questions for a new chat, written from the user's documents
 │       ├── user_settings.py     # Per-account settings
 │       ├── llm_models.py        # Ollama models: list, install, use
 │       ├── usage_stats.py       # Per-account counts for the Statistics page
@@ -237,6 +238,7 @@ Everything else needs the header `Authorization: Bearer <token>`.
 | `PATCH /sessions/{id}` | Rename a chat (body `{"title": "..."}`). |
 | `DELETE /sessions` | Delete all your chats. |
 | `DELETE /sessions/{id}` | Delete a chat with its messages. Your documents are not touched. |
+| `GET /suggestions` | Up to 3 questions for a new chat, written from your documents. `language`: `bg` (default) or `en`. |
 | `POST /query` | Ask a question in a chat (`session_id` in the body) and get the whole answer at once. |
 | `POST /query/stream` | Same, but receive the answer as it is generated. |
 | `GET /statistics` | Your usage and the evaluation runs. `tz` (for example `Europe/Sofia`) sets the time zone of the per-day counts. |
@@ -323,6 +325,16 @@ keyword search found, `keyword_score` (`ts_rank_cd`).
 If the client disconnects (for example, the user presses Stop), generation is cancelled and the part already
 sent is saved with the status `stopped`.
 
+### Suggested questions
+
+A new chat suggests three questions that your own documents can answer. `GET /suggestions` picks random chunks, from
+different documents where possible, and asks your answer model for one question about each. The questions are saved
+per account and language (migration `0009`) and written again only after a document is uploaded or deleted, so
+only the first visit after such a change waits for the model.
+
+`status` in the response is `ready`, `no_documents` (nothing indexed yet) or `unavailable` (for example, Ollama is not
+running). Nothing is saved when it is `unavailable`, so the next visit tries again.
+
 ### Settings
 
 Each account has its own settings (migration `0005`): how many passages the model gets per question (1 to 10,
@@ -398,7 +410,7 @@ once), and PostgreSQL keeps it up to date for new chunks. No re-ingest is needed
 
 ## Tests
 
-Unit tests for the keyword query, the fusion and the hybrid retriever. They need no database, models or
+Unit tests for the keyword query, the fusion, the hybrid retriever and the suggested questions. They need no database, models or
 Ollama:
 
 ```bash

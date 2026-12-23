@@ -625,6 +625,17 @@ p {
   transition: border-color 0.15s, background 0.15s;
 }
 
+.prompt-skeleton {
+  display: block;
+  min-height: 72px;
+}
+
+.prompt-note {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
 .prompt-card svg {
   flex-shrink: 0;
   color: var(--text-3);

@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { clearToken, getToken } from './authToken';
+import type { Language } from '../i18n';
 import type {
   DocumentListResponse,
   DocumentDeleteResponse,
@@ -17,6 +18,7 @@ import type {
   AuthUser,
   TokenResponse,
   StatisticsResponse,
+  SuggestionsResponse,
 } from '../types';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
@@ -204,6 +206,12 @@ export const api = {
   /** Deletes all of the user's chats; the documents stay */
   async deleteAllSessions(): Promise<void> {
     await apiClient.delete('/sessions');
+  },
+
+  /** Questions for a new chat, written from the user's documents; slow only when they have to be generated */
+  async getSuggestions(language: Language, signal?: AbortSignal): Promise<SuggestionsResponse> {
+    const response = await apiClient.get<SuggestionsResponse>('/suggestions', { params: { language }, signal });
+    return response.data;
   },
 
   async getSettings(): Promise<UserSettings> {
