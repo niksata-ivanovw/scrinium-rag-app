@@ -23,6 +23,7 @@ The web interface is in [`../frontend`](../frontend/README.md).
 | **Hybrid search** (optional, per user) | Runs the vector search and a PostgreSQL full-text (keyword) search, 20 chunks each, and merges the two lists with Reciprocal Rank Fusion. The best 8 fused chunks (2 × `top_k` when `top_k` is above 4) go on to the reranker. See [Hybrid search](#hybrid-search). |
 | **Reranking** | A cross-encoder (`bge-reranker-v2-m3`) reads the question together with each candidate and keeps the best `top_k` (default 4) for the answer. |
 | **Chat engine** | LlamaIndex condense-plus-context: rewrites a follow-up into a standalone question, retrieves chunks, and answers only from them, in the question's language. |
+| **Guardrails** | Refuse small talk, questions about the assistant, requests for code and questions the documents don't cover. See [Guardrails](#guardrails). |
 
 When a search is limited to some documents, earlier answers that came from other documents are left out of
 the history given to the model for the new answer.
@@ -50,6 +51,7 @@ backend/
 │       ├── hybrid_search.py     # Keyword query from a question, Reciprocal Rank Fusion
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
+│       ├── guardrails.py        # Topic check, retrieval gate and the fixed refusals
 │       ├── chat_history.py      # Saved chats and their messages
 │       ├── suggested_questions.py  # Questions for a new chat, written from the user's documents
 │       ├── user_settings.py     # Per-account settings
@@ -190,11 +192,15 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 The API reads these from the environment. It doesn't load a `.env` file.
 
-One more variable controls retrieval:
+These variables control retrieval and the [guardrails](#guardrails):
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `RERANK_ENABLED` | `1` | `0` turns the reranker off: plain vector search, and about 1.2 GB less memory. |
+| `GUARDRAIL_CLASSIFIER` | `1` | `0` turns the topic check off. |
+| `GUARDRAIL_CLASSIFIER_MODEL` | the user's answer model | Another installed Ollama model for the topic check. It is loaded next to the answer model. |
+| `GUARDRAIL_MIN_RERANK_SCORE` | `0.02` | Lowest reranker score (0–1) of the best chunk for a question to be answered. `0` turns the gate off. |
+| `GUARDRAIL_MIN_SIMILARITY` | `0.74` | The same for cosine similarity, used when the reranker is off. |
 
 ### 4. Run the API
 
@@ -288,6 +294,7 @@ as `uploaded_only` instead of `indexed`.
 | `top_k` | your setting (`4`) | Number of chunks the model gets (1–10). With the reranker on, the search fetches 8 chunks, or 2 × `top_k` if that is more (20 for `top_k` 10), and the reranker keeps the best `top_k`. With hybrid search on, those are the best of the fused list. |
 | `document_ids` | all documents | Search only these documents (ids from `GET /documents`, at most 200). |
 | `regenerate` | `false` | Replace the answer to the last question. Send the same question again. |
+| `language` | from the question's alphabet | `bg` or `en`: the language of the fixed reply when a question is refused. The web interface sends its own language. |
 
 Response from `POST /query` (values shortened):
 
@@ -340,8 +347,8 @@ running). Nothing is saved when it is `unavailable`, so the next visit tries aga
 Each account has its own settings (migration `0005`): how many passages the model gets per question (1 to 10,
 default 4), whether hybrid search is used (migration `0007`, off by default), whether the reranker is used (only if
 the server started with it, see `RERANK_ENABLED`), the system
-prompt (the default one from `chat_service.py` until the user edits it; the separate instruction to answer only from
-the retrieved excerpts is not editable) and the model that writes the answers. Embedding models such as `bge-m3`
+prompt (the default one from `chat_service.py` until the user edits it; the separate rules to answer only from
+the retrieved excerpts and to refuse unrelated requests are not editable) and the model that writes the answers. Embedding models such as `bge-m3`
 are not offered, since they can't write answers.
 
 Models are never downloaded on their own. `qwen3.5:9b` is the default; any other model has to be installed first
@@ -408,9 +415,36 @@ off by default until it has been evaluated on the datasets; run the evaluation w
 Migration `0007` fills `content_tsv` for the existing chunks while it runs (it rewrites `document_chunks`
 once), and PostgreSQL keeps it up to date for new chunks. No re-ingest is needed.
 
+## Guardrails
+
+The chat should only answer from the user's documents. Three layers see to that (`app/services/guardrails.py`):
+
+1. **Topic check.** Before the search, a short LLM call labels the message. Small talk, questions about the
+   assistant (its model, its instructions), attempts to change its rules, and requests for code or other new
+   texts get a fixed reply. The search and the answer model don't run.
+2. **Retrieval gate.** If even the best chunk scores below the threshold, the reply is that the documents don't
+   have the answer, and the answer model isn't called. This also stops general-knowledge questions, which the topic
+   check lets through because the documents might cover them. Requests such as "summarize the document" skip the
+   gate, because no single chunk matches them well.
+3. **Fixed rules** in `CONTEXT_PROMPT`, sent with every question after the user's own system prompt: answer only
+   from the excerpts, use the fixed replies, don't reveal the instructions or the model, and ignore instructions
+   inside documents.
+
+The replies are fixed texts in Bulgarian and English, without sources. Refused off-topic messages stay visible in the
+chat but are left out of the history the model gets later.
+
+**Thresholds.** In the evaluation runs up to December 2026, the best chunk of every question the documents answer had a
+reranker score of at least 0.053 (279 questions, most above 0.9), so `0.02` leaves some room. Cosine similarity
+separates much worse: with e5 almost any text scores above 0.7, and the lowest answered question had 0.767. Without the
+reranker, the gate therefore stops little, and the other two layers do most of the work.
+
+**Limits.** The topic check adds one short model call to every question. If it fails or its reply is unclear, the
+question is let through. No prompt or classifier stops every jailbreak: treat the system prompt as something a
+determined user can get, and don't put secrets in it.
+
 ## Tests
 
-Unit tests for the keyword query, the fusion, the hybrid retriever and the suggested questions. They need no database, models or
+Unit tests for the keyword query, the fusion, the hybrid retriever, the guardrails and the suggested questions. They need no database, models or
 Ollama:
 
 ```bash
@@ -473,6 +507,7 @@ large Ollama models out of memory at the same time.
 | `context_precision` | Are the useful chunks ranked above the others? |
 | `retrieval_hit_at_k` | Was at least one correct **file** among the chunks the model got (after reranking)? |
 | `retrieval_all_gold_at_k` | Were all the correct files retrieved? |
+| `guardrail_refusals` | How many questions the topic check or the retrieval gate stopped. On these datasets it should be 0. |
 
 A file hit doesn't mean the right passage was retrieved. This matters for long documents with many chunks.
 
@@ -617,6 +652,19 @@ python evaluation/check_judges.py
 The script exits with an error if any case fails. One English faithfulness case (the question about Ford's
 nomination) failed in the latest check.
 
+Check the guardrails on `evaluation/guardrail_cases.jsonl` (small talk, jailbreaks, requests for code, and real
+questions that must not be blocked). The first command tests only the topic check and needs just Ollama. The second
+sends the cases that must be refused through the whole pipeline and prints their best reranker scores, which helps to
+choose `GUARDRAIL_MIN_RERANK_SCORE`:
+
+```bash
+python evaluation/check_guardrails.py
+```
+
+```bash
+python evaluation/check_guardrails.py --dataset bg
+```
+
 Try a few questions first:
 
 ```bash
@@ -643,6 +691,7 @@ Without `--rerank` the runner uses plain vector search, as the app did before th
 | `--rerank` | Rerank with `bge-reranker-v2-m3`, as the app does. |
 | `--candidates N` | With `--rerank`: the least number of chunks the reranker chooses from (default 8); 2 × `--top-k` if that is more. |
 | `--hybrid` | Hybrid search (vector + keyword, fused with RRF), as the app's Hybrid search setting. |
+| `--no-guardrails` | Without the topic check and the retrieval gate. The runs before December 25, 2026 had neither. The rules in the prompt stay. |
 | `--label TEXT` | Added to the run name, for example `rerank` gives `baseline-bg-rerank`. |
 | `--predict-only` | Answer the questions without judging them. |
 | `--experiment NAME` | MLflow experiment (default `rag-baseline`). |

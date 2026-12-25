@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pydantic import BaseModel, Field, field_validator
-from typing import List, Optional, Any, Dict
+from typing import Any, Dict, List, Literal, Optional
 
 class ChunkSource(BaseModel):
     content: str
@@ -29,6 +29,11 @@ class QueryRequest(BaseModel):
     regenerate: bool = Field(
         default=False,
         description="Генерира наново отговора на последния въпрос: предишният ход се маха от историята преди отговора",
+    )
+
+    language: Optional[Literal["bg", "en"]] = Field(
+        default=None,
+        description="Език на съобщението, когато въпросът не е по документите. Без стойност: според азбуката на въпроса",
     )
 
     @field_validator("document_ids")

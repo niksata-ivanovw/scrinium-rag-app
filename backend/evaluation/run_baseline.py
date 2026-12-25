@@ -14,7 +14,8 @@ Everything is logged to the MLflow server (MLFLOW_TRACKING_URI, default http://1
   - params:    embedding model, LLM, judge model, top_k, reranker and its candidates, chunk settings, dataset
   - metrics:   mean correctness, faithfulness, answer_relevancy, context_precision,
                retrieval_hit_at_k (a gold file was retrieved), retrieval_all_gold_at_k (all of them
-               were; differs only for questions with several gold files), failed_predictions,
+               were; differs only for questions with several gold files), guardrail_refusals
+               (questions the topic check or the retrieval gate stopped), failed_predictions,
                missing_scores
   - artifacts: results CSV, one row per question: question, answer, context, ground_truth,
                each score with the judge's reason, and which metrics failed
@@ -67,7 +68,9 @@ from app.dependencies import DatabasePool
 from app.services.chat_service import HybridRetriever, PgVectorRetriever, build_chat_engine, rerank_candidates
 from app.services.embeddings import EMBED_MODEL, build_embed_model
 from app.services.ingestion_service import CHUNK_SETTINGS
+from app.services.guardrails import Guardrails, config_from_env, detect_language
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K
+from app.services.llm_models import make_classifier_llm
 from app.services.reranker import RERANK_CANDIDATES, RERANK_MODEL, build_reranker
 from app.services.retriever import VectorRetrieverService
 from eval_accounts import ACCOUNTS
@@ -156,7 +159,7 @@ class Pipeline:
     """The app's chat engine for one account: single turn, all of the account's documents."""
 
     def __init__(self, user_id: int, top_k: int, rerank: bool = False, candidates: int = RERANK_CANDIDATES,
-                 hybrid: bool = False):
+                 hybrid: bool = False, guardrails: bool = True):
         self.user_id = user_id
         # As the app's "hybrid search" setting: vector + keyword search fused with RRF before the reranker
         self.retriever_class = HybridRetriever if hybrid else PgVectorRetriever
@@ -167,15 +170,23 @@ class Pipeline:
         self.reranker = build_reranker() if rerank else None
         # Same settings as the app's startup (app/main.py); temperature is left unset there too
         self.llm = Ollama(model=LLM_MODEL, base_url=OLLAMA_URL, request_timeout=120.0, thinking=False)
+        # The app's topic check and retrieval gate, with the GUARDRAIL_... variables of this shell
+        self.guardrails = None
+        if guardrails:
+            config = config_from_env()
+            classifier = make_classifier_llm(config.classifier_model or LLM_MODEL) if config.classifier_enabled else None
+            self.guardrails = Guardrails(config, classifier)
 
     @mlflow.trace(name="predict")
     def predict(self, question: str) -> dict:
         retriever = self.retriever_class(self.retriever_service, user_id=self.user_id, top_k=self.top_k,
                                       reranker=self.reranker, candidates=self.candidates)
-        engine = build_chat_engine(retriever, self.llm, history=[], condense_llm=self.llm)
+        engine = build_chat_engine(retriever, self.llm, history=[], condense_llm=self.llm,
+                                   guardrails=self.guardrails, language=detect_language(question))
         response = engine.chat(question)
         return {
             "answer": response.response,
+            "refusal": engine.refusal or "",  # why the guardrails refused the question, if they did
             "chunks": [
                 {
                     "file_name": node.node.metadata.get("file_name"),
@@ -280,6 +291,7 @@ def make_row(question: dict, output, scores: dict | None, error: str, trace_id: 
         "question_id": question["question_id"],
         "question": question["question"],
         "answer": output.get("answer", ""),
+        "refusal": output.get("refusal", ""),
         "context": join_chunks(chunks),
         "ground_truth": question["answer"],
         "retrieved_files": ", ".join(files),
@@ -381,7 +393,7 @@ def run(args):
             raise SystemExit(f"Not every id was found once in the {args.dataset} questions: {wanted}")
     user_id, corpus = find_corpus(eval_email(args.dataset))
     unexpected = check_corpus(args.dataset, corpus, questions)
-    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid)
+    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid, not args.no_guardrails)
 
     if args.predict_only:
         run_type, judge_name = "predict-only", "none"
@@ -411,6 +423,7 @@ def run(args):
             "reranker": RERANK_MODEL if args.rerank else "none",
             "retrieval": f"hybrid (vector + keyword, RRF k={RRF_K}, {HYBRID_CANDIDATES} each)" if args.hybrid else "vector",
             "retrieval_candidates": rerank_candidates(args.top_k, args.candidates) if args.rerank else args.top_k,
+            "guardrails": str(pipeline.guardrails.config) if pipeline.guardrails else "off",
             # The settings in the code now. Re-ingest after changing them (scripts/reingest.py),
             # or the stored chunks don't match what is logged here.
             **{f"chunk_{k}": v for k, v in CHUNK_SETTINGS.items()},
@@ -456,6 +469,7 @@ def run(args):
         mlflow.log_metrics({
             "retrieval_hit_at_k": float(table["gold_file_retrieved"].mean()),
             "retrieval_all_gold_at_k": float(table["all_gold_files_retrieved"].mean()),
+            "guardrail_refusals": int((table["refusal"] != "").sum()),
             "failed_predictions": failed_predictions,
             "missing_scores": missing_scores,
         })
@@ -482,6 +496,8 @@ def main():
                         help="minimum chunks the reranker chooses from (with --rerank); 2 x top-k if that is more")
     parser.add_argument("--hybrid", action="store_true",
                         help="hybrid search (vector + keyword, fused with RRF), as the app's hybrid search setting")
+    parser.add_argument("--no-guardrails", action="store_true",
+                        help="without the topic check and the retrieval gate, as before they were added")
     parser.add_argument("--label", default="", help="added to the run name, e.g. chunk-overlap")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions (pilot)")
     parser.add_argument("--ids", help="only these question ids, comma-separated (pilot)")

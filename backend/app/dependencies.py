@@ -3,6 +3,7 @@ from fastapi import Request
 from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.llms.ollama import Ollama
 
+from app.services.guardrails import GuardrailConfig
 from app.services.storage_service import MinioStorageService
 
 DB_CONFIG = dict(
@@ -39,6 +40,9 @@ def get_llm_client(request: Request) -> Ollama:
 def get_reranker(request: Request):
     """The cross-encoder reranker, or None when RERANK_ENABLED=0."""
     return request.app.state.reranker
+
+def get_guardrail_config(request: Request) -> GuardrailConfig:
+    return request.app.state.guardrail_config
 
 def get_storage_service(request: Request) -> MinioStorageService:
     return request.app.state.storage_service
