@@ -47,6 +47,9 @@ const subscribe = (listener: () => void) => {
 /** The current language's text, for code outside components (messages built in callbacks) */
 export const tr = (): Dictionary => dictionaries[current];
 
+/** The current language, for code outside components */
+export const getLanguage = (): Language => current;
+
 export const useLanguage = (): Language => useSyncExternalStore(subscribe, () => current);
 
 /** The current language's text, for components */

@@ -4,7 +4,7 @@ import { useMatch, useNavigate } from 'react-router-dom';
 import type { DocumentItem, ChatMessage, ChatSession, InvalidFileDetail, ServerChatMessage } from '../types';
 import { api, ApiError } from '../api/client';
 import { RagContext, type UploadResult } from './ragContextInstance';
-import { tr } from '../i18n';
+import { getLanguage, tr } from '../i18n';
 
 /** abort() reason that means "the user pressed Stop" (clearing the chat aborts without it) */
 const STOP_REASON = 'user-stopped';
@@ -401,6 +401,7 @@ export const RagProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           question,
           document_ids: documentIds.length > 0 ? documentIds : undefined,
           regenerate: regenerate || undefined,
+          language: getLanguage(),
         },
         (event) => {
           switch (event.type) {

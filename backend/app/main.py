@@ -11,6 +11,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from app.services.llm_models import DEFAULT_ANSWER_MODEL, make_llm
 from app.services.embeddings import EMBED_MODEL, build_embed_model
+from app.services.guardrails import config_from_env
 from app.services.reranker import RERANK_MODEL, build_reranker
 from app.services.storage_service import MinioStorageService
 
@@ -29,6 +30,8 @@ logger = logging.getLogger("rag.startup")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # STARTUP
+    app.state.guardrail_config = config_from_env()  # first, so a wrong value stops the server before the models load
+    logger.info("guardrails: %s", app.state.guardrail_config)
     logger.info("initializing database, MinIO storage and models")
     app.state.db_pool = DatabasePool()
     app.state.storage_service = MinioStorageService()

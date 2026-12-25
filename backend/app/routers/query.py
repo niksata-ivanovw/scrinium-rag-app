@@ -10,11 +10,12 @@ from llama_index.core.chat_engine.types import StreamingAgentChatResponse
 from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.llms.ollama import Ollama
 
-from app.dependencies import DatabasePool, get_db_pool, get_embed_model, get_llm_client, get_reranker
+from app.dependencies import DatabasePool, get_db_pool, get_embed_model, get_guardrail_config, get_llm_client, get_reranker
 from app.schemas.query import QueryRequest, QueryResponse
 from app.security import get_current_user_id
 from app.services import chat_history, llm_models, user_settings
 from app.services.chat_service import HybridRetriever, PgVectorRetriever, build_chat_engine, node_to_source
+from app.services.guardrails import GuardrailConfig, Guardrails, detect_language
 from app.services.retriever import VectorRetrieverService
 
 logger = logging.getLogger("rag.query")
@@ -48,7 +49,7 @@ def _start_turn(request: QueryRequest, user_id: int, db_pool: DatabasePool) -> c
 
 
 def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, db_pool, embed_model, llm, condense_llm,
-                 reranker=None):
+                 reranker, guardrail_config: GuardrailConfig):
     """The chat engine for this question, set up with the user's settings (Settings page)."""
     settings = user_settings.get(db_pool, user_id)
     if settings.answer_model:
@@ -62,6 +63,11 @@ def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, d
         document_ids=request.document_ids,
         reranker=reranker if settings.rerank_enabled else None,
     )
+    classifier_llm = None
+    if guardrail_config.classifier_enabled:
+        classifier_llm = llm_models.make_classifier_llm(
+            guardrail_config.classifier_model or settings.answer_model or llm_models.DEFAULT_ANSWER_MODEL
+        )
     return build_chat_engine(
         retriever,
         llm,
@@ -69,6 +75,8 @@ def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, d
         condense_llm=condense_llm,
         document_ids=request.document_ids,
         system_prompt=settings.system_prompt,
+        guardrails=Guardrails(guardrail_config, classifier_llm),
+        language=request.language or detect_language(request.question),
     )
 
 
@@ -94,11 +102,13 @@ def handle_query(
         reranker=Depends(get_reranker),
         llm: Ollama = Depends(get_llm_client),
         condense_llm: Ollama = Depends(get_condense_llm),
+        guardrail_config: GuardrailConfig = Depends(get_guardrail_config),
 ):
     """Non-streaming variant: returns the whole answer at once."""
     turn = _start_turn(request, user_id, db_pool)
     try:
-        engine = _make_engine(request, user_id, turn, db_pool, embed_model, llm, condense_llm, reranker)
+        engine = _make_engine(request, user_id, turn, db_pool, embed_model, llm, condense_llm, reranker,
+                              guardrail_config)
         response = engine.chat(request.question)
         sources = [node_to_source(n) for n in response.source_nodes]
     except Exception as e:
@@ -118,6 +128,7 @@ def handle_query_stream(
         reranker=Depends(get_reranker),
         llm: Ollama = Depends(get_llm_client),
         condense_llm: Ollama = Depends(get_condense_llm),
+        guardrail_config: GuardrailConfig = Depends(get_guardrail_config),
 ):
     """
     Streams the answer as NDJSON, one JSON object per line:
@@ -128,12 +139,14 @@ def handle_query_stream(
 
     The question and the answer are saved in the chat `session_id` of the account. If the client disconnects
     (e.g. the user pressed "Stop"), generation is cancelled and the part sent so far is saved as 'stopped'.
+    A question the guardrails refuse (app/services/guardrails.py) is a normal answer: no sources and one token.
     """
     turn = _start_turn(request, user_id, db_pool)
 
     # Retrieval and prompt setup run here, so failures still return a proper HTTP error.
     try:
-        engine = _make_engine(request, user_id, turn, db_pool, embed_model, llm, condense_llm, reranker)
+        engine = _make_engine(request, user_id, turn, db_pool, embed_model, llm, condense_llm, reranker,
+                              guardrail_config)
         response: StreamingAgentChatResponse = engine.stream_chat(request.question)
     except Exception as e:
         _finish(db_pool, turn, "", "error", error=str(e))

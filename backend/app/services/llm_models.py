@@ -47,6 +47,15 @@ def make_llm(model: str) -> Ollama:
     return Ollama(model=model, base_url=OLLAMA_URL, request_timeout=120.0, thinking=False)
 
 
+def make_classifier_llm(model: str) -> Ollama:
+    """For replies of one label: short, and the same every time. num_ctx stays as in make_llm, because Ollama
+    reloads a model that is already loaded when it changes."""
+    llm = make_llm(model)
+    llm.temperature = 0.0
+    llm.additional_kwargs = {"num_predict": 12}
+    return llm
+
+
 def list_installed() -> List[InstalledModel]:
     try:
         response = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=5.0)

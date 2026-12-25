@@ -279,7 +279,7 @@ export const en: Dictionary = {
     rerankOff: ' The server was started without reranking (RERANK_ENABLED=0), so this switch has no effect.',
     prompt: 'Instructions for the model (system prompt)',
     promptDesc:
-      'The model starts every answer with this text. Change it to change the language, style or format of the answers. The rule to answer only from the document excerpts is a separate instruction that can’t be changed here.',
+      'The model starts every answer with this text. Change it to change the language, style or format of the answers. The rules to answer only from the document excerpts and to refuse unrelated requests are separate and can’t be changed here.',
     promptAria: 'System prompt',
     promptDefault: 'Default prompt.',
     promptCustom: 'Custom prompt.',

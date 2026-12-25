@@ -1,3 +1,5 @@
+import type { Language } from '../i18n';
+
 export interface DocumentItem {
   /** Row id in the backend's `documents` table */
   id: number;
@@ -57,6 +59,8 @@ export interface QueryRequest {
   document_ids?: number[];
   /** Re-answer the last question: the backend drops the previous answer from the chat history first */
   regenerate?: boolean;
+  /** Language of the fixed reply to questions that are not about the documents; omitted = guessed from the question */
+  language?: Language;
 }
 
 /** One NDJSON line from POST /query/stream */
