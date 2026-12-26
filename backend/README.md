@@ -301,7 +301,8 @@ about 20 to 50 seconds per page on an M5 Mac, and the upload request stays open 
   succeeds.
 - **Misread words.** The model gives no sign of them. On 34 Bulgarian test pages (upright, tilted or sideways, some
   noisy or faded) about 99% of the characters were right; the mistakes were mostly in names. Check the original file when a name matters.
-- **Other requests** keep working, but answers in the chat use the same Ollama and wait for the page being read.
+- **Other requests** keep working. Answers in the chat come from the same Ollama, so they can be slower while pages
+  are read.
 
 ### Ask a question
 
