@@ -6,4 +6,5 @@ account would change each other's retrieval results.
 ACCOUNTS = {
     "mini_wikipedia": ("eval-bench@example.com", ""),
     "bg": ("eval-bench-bg@example.com", "_BG"),
+    "bg_scan": ("eval-bench-bg-scan@example.com", "_BG_SCAN"),
 }
