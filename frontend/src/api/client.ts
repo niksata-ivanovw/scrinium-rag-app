@@ -135,6 +135,8 @@ export const api = {
     formData.append('file', file);
 
     const response = await apiClient.post<UploadResponse>('/documents', formData, {
+      // No limit: a scanned PDF takes up to a minute per page to read
+      timeout: 0,
       headers: {
         'Content-Type': 'multipart/form-data',
       },

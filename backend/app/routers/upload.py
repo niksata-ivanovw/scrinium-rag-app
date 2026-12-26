@@ -8,6 +8,7 @@ from app.schemas.upload import UploadResponse
 from app.services import document_repository
 from app.services.file_validation import InvalidFileError, validate_document
 from app.services.ingestion_service import DuplicateDocumentError, IngestionService
+from app.services.ocr import OcrError
 from app.services.storage_service import MinioStorageService
 
 router = APIRouter(prefix="/upload", tags=["Upload"])
@@ -27,6 +28,7 @@ def _duplicate(filename: str) -> HTTPException:
         401: {"description": "Not logged in"},
         409: {"description": "You already have a document with the same file name"},
         415: {"description": "Not a valid PDF/DOCX: wrong extension, content does not match it, or corrupted"},
+        503: {"description": "The PDF has scanned pages, and Ollama or the model that reads them is not available"},
     },
 )
 async def handle_upload(
@@ -55,7 +57,7 @@ async def handle_upload(
         raise _duplicate(filename)
 
     try:
-        # Parsing and embedding take seconds per file and are blocking calls. Running them in a worker thread
+        # Parsing and embedding take seconds per file (scanned pages: up to a minute each) and are blocking calls. Running them in a worker thread
         # keeps the server answering (chat, document list) while the frontend uploads a batch file by file.
         result = await run_in_threadpool(
             IngestionService(db_pool, embed_model).ingest,
@@ -67,6 +69,8 @@ async def handle_upload(
         )
     except DuplicateDocumentError:
         raise _duplicate(filename)
+    except OcrError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error while storing and indexing the document: {str(e)}")
 

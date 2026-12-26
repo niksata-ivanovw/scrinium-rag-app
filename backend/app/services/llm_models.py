@@ -26,6 +26,10 @@ class OllamaUnavailableError(Exception):
     """Ollama doesn't answer (not running, or the wrong address)."""
 
 
+class ModelNotUsableError(Exception):
+    """The model is not installed, or can't do what it is needed for."""
+
+
 @dataclass
 class InstalledModel:
     name: str
@@ -54,6 +58,29 @@ def make_classifier_llm(model: str) -> Ollama:
     llm.temperature = 0.0
     llm.additional_kwargs = {"num_predict": 12}
     return llm
+
+
+def make_ocr_llm(model: str) -> Ollama:
+    """For reading page images (ocr.py). num_predict fits a dense page and stops a reply that never ends.
+    The long timeout covers waiting for an answer in the chat to finish. num_ctx: see make_classifier_llm."""
+    llm = make_llm(model)
+    llm.request_timeout = 300.0
+    llm.temperature = 0.0
+    llm.additional_kwargs = {"num_predict": 3000}
+    return llm
+
+
+def check_vision_model(name: str) -> None:
+    """Raises OllamaUnavailableError or ModelNotUsableError unless the model is installed and can read images."""
+    try:
+        response = httpx.post(f"{OLLAMA_URL}/api/show", json={"model": name}, timeout=10.0)
+        if response.status_code == 404:
+            raise ModelNotUsableError(f"the model {name} is not installed in Ollama.")
+        response.raise_for_status()
+    except httpx.HTTPError as e:
+        raise OllamaUnavailableError(str(e)) from e
+    if "vision" not in response.json().get("capabilities", ["vision"]):  # older Ollama versions don't list them
+        raise ModelNotUsableError(f"the model {name} can't read images. Set OCR_MODEL to a vision model.")
 
 
 def list_installed() -> List[InstalledModel]:

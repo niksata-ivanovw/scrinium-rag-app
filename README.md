@@ -12,8 +12,8 @@ question, whichever interface language you choose.
 ## Features
 
 - **Private accounts:** each user has their own documents, chats and settings.
-- **DOCX and PDF upload:** files are checked, split into passages and indexed. Scanned PDFs aren't supported,
-  because there is no OCR.
+- **DOCX and PDF upload:** files are checked, split into passages and indexed. Scanned
+  pages are read by the local vision model, which takes up to a minute per page.
 - **Grounded answers:** the model is instructed to answer only from the retrieved passages, and to say when
   the answer isn't there.
 - **Visible sources:** see which passages were retrieved for each answer.

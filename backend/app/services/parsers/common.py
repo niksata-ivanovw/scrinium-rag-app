@@ -1,7 +1,14 @@
 """parsers/common.py - helpers shared by all parsers (text cleanup, table-row formatting)."""
 import re
+import threading
 
 Block = tuple[str, str, str]  # (kind: "para" | "table_row", text, style_name)
+
+TERMINAL = tuple(".!?:;…»“”\"")
+BULLET = re.compile(r"^([-–—•▪*=]|\d{1,2}[.)]|[а-яА-Яa-zA-Z][.)/])\s")
+
+# pdfium isn't thread-safe, and uploads run in worker threads: hold this around every use of pypdfium2
+PDFIUM_LOCK = threading.Lock()
 
 
 def clean(text: str) -> str:

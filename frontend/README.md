@@ -51,7 +51,8 @@ Open the address Vite prints, usually <http://localhost:5173>.
 ### Connecting to the backend
 
 By default the app sends requests to `/api`. The Vite server forwards them to `http://127.0.0.1:8000` and
-removes the `/api` prefix (see `vite.config.ts`). It allows up to 3 minutes for a response.
+removes the `/api` prefix (see `vite.config.ts`). The proxy sets no time limit, because reading a scanned
+PDF can take many minutes. The API client waits up to 3 minutes for its other requests.
 
 | Variable | Default | Purpose |
 |---|---|---|

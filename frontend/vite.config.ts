@@ -9,8 +9,7 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
         secure: false,
-        timeout: 180000,
-        proxyTimeout: 180000,
+        // No proxy timeout: uploading a scanned PDF can take many minutes. The API client limits its other requests.
         rewrite: (path) => path.replace(/^\/api/, ''),
       },
     },
