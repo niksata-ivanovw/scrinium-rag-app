@@ -16,6 +16,8 @@ import filetype
 import pypdfium2 as pdfium
 from docx import Document
 
+from app.services.parsers.common import PDFIUM_LOCK
+
 PDF_MIME = "application/pdf"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -38,12 +40,13 @@ class InvalidFileError(Exception):
 
 
 def _check_pdf_opens(data: bytes) -> None:
-    pdf = pdfium.PdfDocument(data)
-    try:
-        if len(pdf) == 0:
-            raise ValueError("PDF has no pages")
-    finally:
-        pdf.close()
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(data)
+        try:
+            if len(pdf) == 0:
+                raise ValueError("PDF has no pages")
+        finally:
+            pdf.close()
 
 
 def _check_docx_opens(data: bytes) -> None:

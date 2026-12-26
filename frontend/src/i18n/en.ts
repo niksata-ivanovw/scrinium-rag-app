@@ -127,7 +127,7 @@ export const en: Dictionary = {
   upload: {
     badFormat: (filename) => `Invalid format. Only .pdf and .docx files are supported (selected file: ${filename}).`,
     title: 'Upload documents (PDF or DOCX)',
-    processingNote: 'The files are being stored in MinIO and embedded with multilingual-e5-large into pgvector...',
+    processingNote: 'The files are being stored in MinIO and embedded with multilingual-e5-large into pgvector. Scanned pages can take up to a minute each.',
     dropHint: 'Drag files here or click to choose them. You can pick several at once.',
     choose: 'Choose files',
     addMore: 'Add more',

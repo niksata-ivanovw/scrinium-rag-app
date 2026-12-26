@@ -18,6 +18,7 @@ The web interface is in [`../frontend`](../frontend/README.md).
 | **MinIO** | Stores the original files in the `rag-documents` bucket, under a separate path per user. |
 | **PostgreSQL + pgvector** | Stores users, documents, chunks with their embeddings (1024 dimensions), chats and settings. |
 | **Parsers** | Turn DOCX and PDF files into paragraphs, headings and table rows. |
+| **OCR** | Reads the scanned pages of a PDF with the vision model in Ollama. See [Scanned PDFs](#scanned-pdfs). |
 | **Chunking** | Splits at headings first. Long sections are also split where the topic changes, measured with embeddings. Chunks aim for 300–1200 characters. Each chunk starts with a `document title > section` line and repeats up to 15% of the previous chunk of the same section. |
 | **Retrieval** | Exact cosine similarity search over the chunks the user is allowed to search. It fetches 8 candidate chunks (2 × `top_k` when `top_k` is above 4). |
 | **Hybrid search** (optional, per user) | Runs the vector search and a PostgreSQL full-text (keyword) search, 20 chunks each, and merges the two lists with Reciprocal Rank Fusion. The best 8 fused chunks (2 × `top_k` when `top_k` is above 4) go on to the reranker. See [Hybrid search](#hybrid-search). |
@@ -51,6 +52,7 @@ backend/
 │       ├── hybrid_search.py     # Keyword query from a question, Reciprocal Rank Fusion
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
+│       ├── ocr.py               # Reads scanned PDF pages with a vision model in Ollama
 │       ├── guardrails.py        # Topic check, retrieval gate and the fixed refusals
 │       ├── chat_history.py      # Saved chats and their messages
 │       ├── suggested_questions.py  # Questions for a new chat, written from the user's documents
@@ -197,6 +199,8 @@ These variables control retrieval and the [guardrails](#guardrails):
 | Variable | Default | Purpose |
 |---|---|---|
 | `RERANK_ENABLED` | `1` | `0` turns the reranker off: plain vector search, and about 1.2 GB less memory. |
+| `OCR_ENABLED` | `1` | `0` turns OCR off: scanned pages are skipped. |
+| `OCR_MODEL` | `qwen3.5:9b` | The Ollama model that reads scanned pages. It must be installed and able to read images. |
 | `GUARDRAIL_CLASSIFIER` | `1` | `0` turns the topic check off. |
 | `GUARDRAIL_CLASSIFIER_MODEL` | the user's answer model | Another installed Ollama model for the topic check. It is loaded next to the answer model. |
 | `GUARDRAIL_MIN_RERANK_SCORE` | `0.02` | Lowest reranker score (0–1) of the best chunk for a question to be answered. `0` turns the gate off. |
@@ -269,9 +273,10 @@ Before anything is stored, the API checks the file's content, not just its exten
 |---|---|
 | `409` | You already have a document with this file name. |
 | `415` | Unsupported extension, empty file, content that doesn't match the extension, or a file that can't be opened. |
+| `503` | The PDF has scanned pages, but Ollama isn't running, or `OCR_MODEL` isn't installed or can't read images. Nothing is stored. |
 
-There is no OCR. A scanned PDF with no text layer has no chunks to search, and `GET /documents` shows it
-as `uploaded_only` instead of `indexed`.
+A document without any text has no chunks to search, and `GET /documents` shows it as `uploaded_only` instead of
+`indexed`: a scanned PDF uploaded with OCR off, for example, or one whose pages can't be read.
 
 ```json
 {
@@ -283,6 +288,21 @@ as `uploaded_only` instead of `indexed`.
   "message": "obqva.docx has been successfully processed and 12 chunks were created."
 }
 ```
+
+#### Scanned PDFs
+
+A PDF page that is an image without usable text is read by `OCR_MODEL`; all other pages keep their own text. It takes
+about 20 to 50 seconds per page on an M5 Mac, and the upload request stays open until the file is done.
+
+- **Sideways and upside-down pages.** If the model repeats itself or never finishes, which often happens
+  with an upside-down page, the page is turned by 180, 90 and 270 degrees until one reply is good.
+- **Blank pages and photos** give no text.
+- **Pages that can't be read** in any direction are left out with a warning in the server log. The upload still
+  succeeds.
+- **Misread words.** The model gives no sign of them. On 34 Bulgarian test pages (upright, tilted or sideways, some
+  noisy or faded) about 99% of the characters were right; the mistakes were mostly in names. Check the original file when a name matters.
+- **Other requests** keep working. Answers in the chat come from the same Ollama, so they can be slower while pages
+  are read.
 
 ### Ask a question
 
@@ -444,7 +464,8 @@ determined user can get, and don't put secrets in it.
 
 ## Tests
 
-Unit tests for the keyword query, the fusion, the hybrid retriever, the guardrails and the suggested questions. They need no database, models or
+Unit tests for the keyword query, the fusion, the hybrid retriever, the guardrails, the suggested questions and
+the OCR of scanned pages. They need no database, models or
 Ollama:
 
 ```bash
@@ -489,6 +510,7 @@ again or restore the database backup.
 |---|---|
 | `mini_wikipedia` | English questions from [`rag-datasets/rag-mini-wikipedia`](https://huggingface.co/datasets/rag-datasets/rag-mini-wikipedia), each passage stored as its own DOCX file. Reviewed against the passages, with defective questions dropped or corrected. |
 | `bg` | 92 Bulgarian questions over 25 documents: your own literature essays and a race regulation, plus 18 Bulgarian Wikipedia articles. 8 of the articles have questions; 10 are distractors about similar authors (Dubarova, Fotev, Debelyanov, ...), so retrieval must find the right document among related ones. Generated with Ragas, then reviewed. |
+| `bg_scan` | 15 hand-written questions on 13 scanned Bulgarian PDFs, each with one defect (low resolution, tilted, turned, noisy, faded, photographed...). Made by `evaluation/build_ocr_testset.py` from `eval_documents/bg_wiki`; ingesting it runs OCR. |
 
 The documents, question sets, results, credentials and MLflow data are **ignored by Git**, so a fresh clone
 doesn't include them. Back up anything you can't recreate, especially the reviewed Bulgarian set.

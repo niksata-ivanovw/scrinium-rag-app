@@ -3,7 +3,7 @@ import os
 import tempfile
 import uuid
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import psycopg2.errors
 import psycopg2.extras
@@ -12,6 +12,7 @@ from pgvector.psycopg2 import register_vector
 
 from app.dependencies import DatabasePool
 from app.services.chunking import chunk_blocks
+from app.services.ocr import OcrConfig, build_page_reader, config_from_env
 from app.services.parsers import read_blocks
 from app.services.storage_service import MinioStorageService
 
@@ -50,9 +51,10 @@ def storage_key_for(user_id: int, filename: str) -> str:
 
 
 class IngestionService:
-    def __init__(self, db_pool: DatabasePool, embed_model: BaseEmbedding):
+    def __init__(self, db_pool: DatabasePool, embed_model: BaseEmbedding, ocr_config: Optional[OcrConfig] = None):
         self.db_pool = db_pool
         self.embed_model = embed_model
+        self.page_reader = build_page_reader(ocr_config or config_from_env())
 
     def _parse_and_embed(self, filename: str, file_bytes: bytes) -> Tuple[list, List[list]]:
         """Parse -> chunk -> embed. No side effects, so a file that fails here leaves nothing behind."""
@@ -61,7 +63,7 @@ class IngestionService:
             tmp.write(file_bytes)
             tmp_path = tmp.name
         try:
-            blocks = read_blocks(tmp_path)
+            blocks = read_blocks(tmp_path, self.page_reader)
             chunks = chunk_blocks(
                 blocks,
                 self.embed_model.get_text_embedding_batch,

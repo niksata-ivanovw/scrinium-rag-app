@@ -125,7 +125,7 @@ export const bg = {
   upload: {
     badFormat: (filename: string) => `Невалиден формат. Поддържат се само .pdf и .docx файлове (избран файл: ${filename}).`,
     title: 'Качи документи (PDF или DOCX)',
-    processingNote: 'Файловете се съхраняват в MinIO и векторизират с multilingual-e5-large в pgvector...',
+    processingNote: 'Файловете се съхраняват в MinIO и векторизират с multilingual-e5-large в pgvector. Сканираните страници може да отнемат до минута всяка.',
     dropHint: 'Плъзнете файлове или кликнете за избор от компютъра. Може да изберете няколко наведнъж.',
     choose: 'Избери файлове',
     addMore: 'Добави още',

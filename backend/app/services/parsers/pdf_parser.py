@@ -7,21 +7,66 @@ What it does that plain extract_text() does not:
   * headings are detected from font size and bold, and emitted with style "Heading"
     (chunking.heading_level() already treats that style as a section boundary);
   * repeated headers/footers and bare page numbers are dropped;
-  * dotted form leaders ("Име……………") are collapsed.
+  * dotted form leaders ("Име……………") are collapsed;
+  * scanned pages (an image without usable text) are read by the page reader, if there is one (ocr.py).
+    All other pages keep their real text, and the order of the pages stays.
 
-Limits: scanned PDFs have no text layer (needs OCR); multi-row table headers and
-multi-column page layouts are not understood.
+Limits: multi-row table headers and multi-column page layouts are not understood.
 """
 import re
 import statistics as st
+from typing import Optional, Protocol
 
 import pdfplumber
+import pypdfium2 as pdfium
+from PIL import Image
 
-from .common import Block, clean, table_to_blocks
+from .common import BULLET, PDFIUM_LOCK, TERMINAL, Block, clean, table_to_blocks
+from .ocr_text import text_to_blocks
 
-TERMINAL = tuple(".!?:;…»“”\"")
-BULLET = re.compile(r"^([-–—•▪*=]|\d{1,2}[.)]|[а-яА-Яa-zA-Z][.)/])\s")
+# A page with fewer letters and digits than this may be a scan with only a stamp or a page number as real text
+MIN_TEXT_CHARS = 20
+MAX_IMAGE_SIDE = 1600  # pixels; bigger scans are shrunk for the vision model, smaller ones are not enlarged
 LEADER = re.compile(r"(?:[.…]\s*){3,}")
+
+
+class PageReader(Protocol):
+    def read(self, image: Image.Image, name: str) -> Optional[str]:
+        """The text of a page image ("" if there is none), or None if it can't be read."""
+
+
+def _is_scan(page) -> bool:
+    """No usable text, and images that cover the page (any real image if there is no text at all)."""
+    chars = sum(c["text"].isalnum() for c in page.chars)
+    if chars >= MIN_TEXT_CHARS or not page.images:
+        return False
+    area = sum(max(0, min(i["x1"], page.width) - max(i["x0"], 0)) * max(0, min(i["bottom"], page.height) - max(i["top"], 0))
+               for i in page.images)
+    return area / (page.width * page.height) >= (0.5 if chars else 0.1)
+
+
+def _render_scale(page) -> float:
+    """The scan's own resolution (1 = 72 dpi), so that the longest side is at most MAX_IMAGE_SIDE pixels."""
+    native = max(max(i["srcsize"]) / max(i["width"], i["height"], 1) for i in page.images)
+    return min(max(native, 1.0), MAX_IMAGE_SIDE / max(page.width, page.height))
+
+
+def _render(path: str, page_index: int, scale: float) -> Image.Image:
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(path)
+        try:
+            return pdf[page_index].render(scale=scale).to_pil().convert("RGB")
+        finally:
+            pdf.close()
+
+
+def _join_page_break(blocks: list[Block], following: list[Block]) -> list[Block]:
+    """Joins a paragraph that goes on from one scanned page to the next. Changes the last block of `blocks`."""
+    if blocks and following and blocks[-1][0] == following[0][0] == "para" and not blocks[-1][2] and not following[0][2] \
+            and not blocks[-1][1].endswith(TERMINAL) and following[0][1][:1].islower():
+        blocks[-1] = ("para", f"{blocks[-1][1]} {following[0][1]}", "")
+        return following[1:]
+    return following
 
 
 def _is_inside(c: dict, boxes: list[tuple]) -> bool:
@@ -75,10 +120,13 @@ def _page_items(page, boxes):
     return items
 
 
-def read_blocks(path: str) -> list[Block]:
+def read_blocks(path: str, page_reader: Optional[PageReader] = None) -> list[Block]:
+    scans: dict[int, float] = {}  # page index -> render scale
     with pdfplumber.open(path) as pdf:
         per_page = []
         for pno, page in enumerate(pdf.pages):
+            if page_reader is not None and _is_scan(page):
+                scans[pno] = _render_scale(page)
             tables = page.find_tables()
             boxes = [t.bbox for t in tables]
             items = _page_items(page, boxes)
@@ -86,11 +134,19 @@ def read_blocks(path: str) -> list[Block]:
             items.sort(key=lambda x: x[0])
             per_page.append((pno, page.height, page.width, items))
 
+    scanned: dict[int, list[Block]] = {}
+    for pno, scale in scans.items():
+        text = page_reader.read(_render(path, pno, scale), f"page {pno + 1} of {len(per_page)}")
+        blocks_read = text_to_blocks(text or "")
+        if blocks_read:  # otherwise the page keeps whatever real text it has
+            scanned[pno] = blocks_read
+            per_page[pno][3].clear()
+
     lines = [p for _, _, _, items in per_page for _, k, p in items if k == "line"]
-    if not lines:
-        return []  # no text layer -> scanned PDF
-    body = st.median([l["size"] for l in lines for _ in range(l["n"])])  # weighted by characters
-    line_h = st.median([l["bottom"] - l["top"] for l in lines])
+    if not lines and not scanned:
+        return []  # no text layer, and no OCR
+    body = st.median([l["size"] for l in lines for _ in range(l["n"])] or [0])  # weighted by characters
+    line_h = st.median([l["bottom"] - l["top"] for l in lines] or [0])
 
     # repeated header/footer text (digits normalised), only meaningful for >= 3 pages
     seen: dict[str, int] = {}
@@ -114,6 +170,10 @@ def read_blocks(path: str) -> list[Block]:
         buf, prev = [], None
 
     for pno, h, w, items in per_page:
+        if pno in scanned:
+            flush()
+            blocks.extend(_join_page_break(blocks, scanned[pno]) if pno - 1 in scanned else scanned[pno])
+            continue
         right = sorted(p["x1"] for _, k, p in items if k == "line")
         margin = right[int(len(right) * 0.9)] if right else w
         for top, kind, payload in items:

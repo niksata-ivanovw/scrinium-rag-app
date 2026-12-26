@@ -46,7 +46,7 @@ def list_documents(
             upload_date=r.created_at,
             chunks_count=r.chunks_count,
             size=r.size_bytes,
-            # A document with no chunks has no extractable text (e.g. a scanned PDF)
+            # A document with no chunks has no text (e.g. a scanned PDF uploaded with OCR off, or a photo)
             status="indexed" if r.chunks_count > 0 else "uploaded_only",
         )
         for r in records
