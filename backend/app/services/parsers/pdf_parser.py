@@ -8,7 +8,8 @@ What it does that plain extract_text() does not:
     (chunking.heading_level() already treats that style as a section boundary);
   * repeated headers/footers and bare page numbers are dropped;
   * dotted form leaders ("Име……………") are collapsed;
-  * scanned pages (an image without usable text) are read by the page reader, if there is one (ocr.py).
+  * scanned pages (an image without usable text) and pages whose letters are drawn as shapes (some apps export
+    PDFs like that) are read by the page reader, if there is one (ocr.py).
     All other pages keep their real text, and the order of the pages stays.
 
 Limits: multi-row table headers and multi-column page layouts are not understood.
@@ -26,6 +27,8 @@ from .ocr_text import text_to_blocks
 
 # A page with fewer letters and digits than this may be a scan with only a stamp or a page number as real text
 MIN_TEXT_CHARS = 20
+# A page without usable text but with at least this many curved shapes may be text drawn as outlines, one per letter
+MIN_LETTER_SHAPES = 50
 MAX_IMAGE_SIDE = 1600  # pixels; bigger scans are shrunk for the vision model, smaller ones are not enlarged
 LEADER = re.compile(r"(?:[.…]\s*){3,}")
 
@@ -35,20 +38,27 @@ class PageReader(Protocol):
         """The text of a page image ("" if there is none), or None if it can't be read."""
 
 
-def _is_scan(page) -> bool:
-    """No usable text, and images that cover the page (any real image if there is no text at all)."""
+def _needs_ocr(page) -> bool:
+    """No usable text, and either images that cover the page (any real image if there is no text at all) or letters
+    drawn as shapes."""
     chars = sum(c["text"].isalnum() for c in page.chars)
-    if chars >= MIN_TEXT_CHARS or not page.images:
+    if chars >= MIN_TEXT_CHARS:
         return False
+    if len(page.curves) >= MIN_LETTER_SHAPES:
+        return True
     area = sum(max(0, min(i["x1"], page.width) - max(i["x0"], 0)) * max(0, min(i["bottom"], page.height) - max(i["top"], 0))
                for i in page.images)
     return area / (page.width * page.height) >= (0.5 if chars else 0.1)
 
 
 def _render_scale(page) -> float:
-    """The scan's own resolution (1 = 72 dpi), so that the longest side is at most MAX_IMAGE_SIDE pixels."""
+    """The scan's own resolution (1 = 72 dpi), so that the longest side is at most MAX_IMAGE_SIDE pixels. Shapes have
+    no resolution of their own, so a page with letters drawn as shapes gets the maximum."""
+    limit = MAX_IMAGE_SIDE / max(page.width, page.height)
+    if len(page.curves) >= MIN_LETTER_SHAPES or not page.images:
+        return limit
     native = max(max(i["srcsize"]) / max(i["width"], i["height"], 1) for i in page.images)
-    return min(max(native, 1.0), MAX_IMAGE_SIDE / max(page.width, page.height))
+    return min(max(native, 1.0), limit)
 
 
 def _render(path: str, page_index: int, scale: float) -> Image.Image:
@@ -125,7 +135,7 @@ def read_blocks(path: str, page_reader: Optional[PageReader] = None) -> list[Blo
     with pdfplumber.open(path) as pdf:
         per_page = []
         for pno, page in enumerate(pdf.pages):
-            if page_reader is not None and _is_scan(page):
+            if page_reader is not None and _needs_ocr(page):
                 scans[pno] = _render_scale(page)
             tables = page.find_tables()
             boxes = [t.bbox for t in tables]

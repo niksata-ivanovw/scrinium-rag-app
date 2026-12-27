@@ -76,7 +76,17 @@ def scan_image(size=(850, 1100)) -> Image.Image:
 def text_page(text: str) -> bytes:
     """A one-page PDF with real text."""
     lines = [text[i:i + 80] for i in range(0, len(text), 80)]
-    content = "BT /F1 11 Tf 50 740 Td 14 TL " + " ".join(f"({line}) Tj T*" for line in lines) + " ET"
+    return page_with("BT /F1 11 Tf 50 740 Td 14 TL " + " ".join(f"({line}) Tj T*" for line in lines) + " ET")
+
+
+def outlined_page(letters: int) -> bytes:
+    """A one-page PDF with `letters` curved shapes, as when text is exported as outlines: no text and no image."""
+    return page_with(" ".join(
+        f"{50 + i % 40 * 12} {700 - i // 40 * 14} m {58 + i % 40 * 12} {710 - i // 40 * 14} "
+        f"{58 + i % 40 * 12} {700 - i // 40 * 14} {50 + i % 40 * 12} {706 - i // 40 * 14} c f" for i in range(letters)))
+
+
+def page_with(content: str) -> bytes:
     objects = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -125,6 +135,19 @@ def test_scanned_page_is_read(tmp_path):
     assert blocks[0] == ("para", "History", "Heading")
     assert blocks[1][1].startswith("The museum opened in 1907")
     assert page_reader.llm.images[0].size == (850, 1100)  # its own resolution
+
+
+def test_page_with_letters_drawn_as_shapes_is_read(tmp_path):
+    page_reader = reader(PAGE_TEXT)
+    blocks = read_blocks(pdf_file(tmp_path, outlined_page(300)), page_reader)
+    assert blocks[0] == ("para", "History", "Heading")
+    assert 1590 <= max(page_reader.llm.images[0].size) <= 1601
+
+
+def test_few_shapes_without_text_are_not_sent_to_the_model(tmp_path):
+    page_reader = reader()
+    assert read_blocks(pdf_file(tmp_path, outlined_page(10)), page_reader) == []
+    assert page_reader.llm.images == []
 
 
 def test_big_scan_is_shrunk(tmp_path):

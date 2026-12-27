@@ -291,7 +291,8 @@ A document without any text has no chunks to search, and `GET /documents` shows 
 
 #### Scanned PDFs
 
-A PDF page that is an image without usable text is read by `OCR_MODEL`; all other pages keep their own text. It takes
+A PDF page without usable text is read by `OCR_MODEL` if it is an image, or if its letters are drawn as shapes (some
+apps export PDFs like that); all other pages keep their own text. It takes
 about 20 to 50 seconds per page on an M5 Mac, and the upload request stays open until the file is done.
 
 - **Sideways and upside-down pages.** If the model repeats itself or never finishes, which often happens
