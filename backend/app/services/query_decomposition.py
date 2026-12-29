@@ -30,15 +30,14 @@ DECOMPOSE_PROMPT = """Decide whether a question asks for several different facts
 
 It asks for ONE fact, so "several" is false, when there is one question word and the rest only describes what is asked about:
 a year, a place, a title, a list of names, a "who", "which" or "after" clause. Most questions are like this.
-It is also ONE search when the second part is about whatever the first part finds ("which cities have a port and how big are they").
 It asks for SEVERAL facts when it joins two questions ("where and when", "who wrote X and when was Y built"), or compares
 things that have to be looked up separately.
 
 In "questions":
 - If "several" is false, leave the list empty.
 - Otherwise put 2 to {max_parts} sub-questions, only about what was asked. Together they must cover the whole question.
-- Each must make sense on its own: repeat names, titles and dates in full instead of "he", "it", "there" or "which of the three".
-- For a comparison, ask for the fact about each thing by its name, not which one wins.
+- Each must make sense on its own: repeat names, titles and dates in full instead of "he", "it" or "there".
+- For a comparison, ask for the fact about each thing, not which one wins.
 - Keep the language of the question and add no facts.
 
 Examples:
@@ -50,10 +49,6 @@ Question: Кога е роден Иван Вазов и кой е написал
 {{"several": true, "questions": ["Кога е роден Иван Вазов?", "Кой е написал „Бай Ганьо“?"]}}
 Question: Which is longer, the Danube or the Rhine?
 {{"several": true, "questions": ["How long is the Danube?", "How long is the Rhine?"]}}
-Question: Коя от реките е най-дълга и коя най-къса: Марица, Искър или Струма?
-{{"several": true, "questions": ["Колко е дълга Марица?", "Колко е дълга Искър?", "Колко е дълга Струма?"]}}
-Question: Кои градове имат пристанище и колко жители имат?
-{{"several": false, "questions": []}}
 Question: Кой връх е по-висок, Мусала или Вихрен, и кога е изкачен Мусала?
 {{"several": true, "questions": ["Колко е висок Мусала?", "Колко е висок Вихрен?", "Кога е изкачен Мусала?"]}}
 
