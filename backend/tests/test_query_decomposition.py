@@ -78,6 +78,21 @@ def test_falls_back_to_the_question_itself(bad):
     assert decompose(TWO, FakeLLM(bad)) == [TWO]
 
 
+@pytest.mark.parametrize("parts, expected", [
+    (["Колко е висок Мусала?", "Колко е висок Вихрен?", "Кой от двата е по-висок?"], ["Колко е висок Мусала?", "Колко е висок Вихрен?"]),
+    (["Кои градове имат пристанище?", "Колко жители имат тези градове?"], None),
+])
+def test_parts_that_refer_to_another_part_are_dropped(parts, expected):
+    question = "Кой е по-висок, Мусала или Вихрен?"
+    assert decompose(question, FakeLLM(reply(True, *parts))) == (expected or [question])
+
+
+def test_the_users_own_reference_is_kept():
+    question = "What does this contract say about rent and about deposits?"
+    parts = ["What does this contract say about rent?", "What does this contract say about deposits?"]
+    assert decompose(question, FakeLLM(reply(True, *parts))) == parts
+
+
 # --- the chat engine -------------------------------------------------------------------------------------
 
 class FakeRetriever(BaseRetriever):
