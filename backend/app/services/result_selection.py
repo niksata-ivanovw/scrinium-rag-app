@@ -13,7 +13,7 @@ from app.schemas.query import ChunkSource
 from app.services.hybrid_search import chunk_key
 
 # Lowest reranker score (0-1) with which a document's best chunk gets a place.
-# Chosen with evaluation/tune_doc_quota.py: see "Questions about several documents" in the README.
+# Lower values swapped in chunks that don't answer the question (evaluation/tune_doc_quota.py, results in the README).
 DEFAULT_QUOTA_MIN_SCORE = 0.1
 # Metadata key on a chunk of a split question: the question or sub-question it scored best for
 FOUND_FOR_KEY = "found_for"
