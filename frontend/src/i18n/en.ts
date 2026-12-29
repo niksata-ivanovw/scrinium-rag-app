@@ -273,6 +273,9 @@ export const en: Dictionary = {
     hybrid: 'Hybrid search',
     hybridDesc:
       'Searches by meaning and by exact words at the same time, and combines the results. Helps with names, numbers and rare terms. Words are matched only in the exact form used in the question.',
+    decompose: 'Split multi-part questions',
+    decomposeDesc:
+      'When a question asks for several things, such as a comparison, each part is searched on its own. Helps with questions about more than one document, but those answers take longer.',
     rerank: 'Rerank excerpts',
     rerankDesc:
       'A second model orders the excerpts found by how well they answer the question. The order is more accurate, but search is slower and uses more memory.',

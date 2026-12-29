@@ -14,6 +14,7 @@ from app.services.embeddings import EMBED_MODEL, build_embed_model
 from app.services.guardrails import config_from_env
 from app.services.ocr import config_from_env as ocr_config_from_env
 from app.services.reranker import RERANK_MODEL, build_reranker
+from app.services.result_selection import quota_from_env
 from app.services.storage_service import MinioStorageService
 
 sys.path.append(str(Path(__file__).resolve().parent))
@@ -32,7 +33,9 @@ logger = logging.getLogger("rag.startup")
 async def lifespan(app: FastAPI):
     # STARTUP
     app.state.guardrail_config = config_from_env()  # first, so a wrong value stops the server before the models load
+    app.state.quota_min_score = quota_from_env()
     logger.info("guardrails: %s", app.state.guardrail_config)
+    logger.info("document quota: %s", app.state.quota_min_score or "off")
     logger.info("OCR for scanned PDF pages: %s", ocr_config_from_env())
     logger.info("initializing database, MinIO storage and models")
     app.state.db_pool = DatabasePool()
