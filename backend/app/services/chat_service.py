@@ -9,12 +9,15 @@ from llama_index.core.chat_engine.condense_plus_context import DEFAULT_CONDENSE_
 from llama_index.core.base.llms.generic_utils import messages_to_history_str
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.core.memory import ChatMemoryBuffer
+from llama_index.core.prompts import PromptTemplate
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 
 from app.schemas.query import ChunkSource
 from app.services import guardrails as guards
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K, rrf_fuse
+from app.services.query_decomposition import decompose, parts_instruction
 from app.services.reranker import RERANK_CANDIDATES, Reranker
+from app.services.result_selection import FOUND_FOR_KEY, select, select_for_parts
 from app.services.retriever import VectorRetrieverService
 
 logger = logging.getLogger("rag.chat")
@@ -106,66 +109,26 @@ def rerank_candidates(top_k: int, minimum: int = RERANK_CANDIDATES) -> int:
     return max(minimum, CANDIDATES_PER_RESULT * top_k)
 
 
-class PgVectorRetriever(BaseRetriever):
-    """
-    Adapts VectorRetrieverService (pgvector search) to the LlamaIndex retriever interface.
-    With a reranker, the search fetches rerank_candidates(top_k) chunks and the reranker keeps the best `top_k`;
-    without one, the search returns `top_k` chunks directly.
-    """
-
-    def __init__(
-        self,
-        service: VectorRetrieverService,
-        user_id: int,
-        top_k: int = 3,
-        document_ids: Optional[List[int]] = None,
-        reranker: Optional[Reranker] = None,
-        candidates: int = RERANK_CANDIDATES,
-    ):
-        super().__init__()
-        self._service = service
-        self._user_id = user_id
-        self._top_k = top_k
-        self._document_ids = document_ids
-        self._reranker = reranker
-        self._candidates = rerank_candidates(top_k, candidates)
-
-    def _retrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
-        sources = self._service.search(
-            query_bundle.query_str,
-            user_id=self._user_id,
-            top_k=self._candidates if self._reranker else self._top_k,
-            document_ids=self._document_ids,
-        )
-        if self._reranker:
-            sources = self._reranker.rerank(query_bundle.query_str, sources, self._top_k)
-        return sources_to_nodes(sources)
-
-
-# Scores that hybrid search adds to a chunk's metadata: shown in the app, but not given to the LLM
-_HYBRID_SCORE_KEYS = ["rrf_score", "keyword_score"]
+# Metadata that the search adds to a chunk: for the app and the logs, not for the LLM
+_SEARCH_KEYS = ["rrf_score", "keyword_score", FOUND_FOR_KEY]
 
 
 def sources_to_nodes(sources: List[ChunkSource]) -> List[NodeWithScore]:
     return [
         NodeWithScore(
-            node=TextNode(text=s.content, metadata=s.metadata, excluded_llm_metadata_keys=list(_HYBRID_SCORE_KEYS)),
+            node=TextNode(text=s.content, metadata=s.metadata, excluded_llm_metadata_keys=list(_SEARCH_KEYS)),
             score=s.similarity_score,
         )
         for s in sources
     ]
 
 
-class HybridRetriever(BaseRetriever):
+class _ChunkRetriever(BaseRetriever):
     """
-    Hybrid search, with the same interface as PgVectorRetriever:
-      1. the vector search and the keyword search each return `per_search` chunks (default 20),
-      2. Reciprocal Rank Fusion merges the two lists (app/services/hybrid_search.py),
-      3. with a reranker, the best rerank_candidates(top_k) fused chunks (8, or 2 x top_k if more) are reranked
-         and the best `top_k` kept;
-         without one, the best `top_k` fused chunks are used directly.
-    Each chunk keeps its cosine similarity in similarity_score; metadata gets "rrf_score",
-    "keyword_score" (if the keyword search found it) and "rerank_score" (if reranked).
+    What the two retrievers share: search, rerank, and choose the `top_k` chunks for the LLM.
+    With a reranker, the search fetches rerank_candidates(top_k) chunks to choose from, and `quota_min_score` turns
+    on the per-document quota (app/services/result_selection.py). Without one, the search's best `top_k` are used,
+    because the quota needs scores that say how well a chunk answers the question.
     """
 
     def __init__(
@@ -176,8 +139,7 @@ class HybridRetriever(BaseRetriever):
         document_ids: Optional[List[int]] = None,
         reranker: Optional[Reranker] = None,
         candidates: int = RERANK_CANDIDATES,
-        per_search: int = HYBRID_CANDIDATES,
-        rrf_k: int = RRF_K,
+        quota_min_score: Optional[float] = None,
     ):
         super().__init__()
         self._service = service
@@ -186,20 +148,64 @@ class HybridRetriever(BaseRetriever):
         self._document_ids = document_ids
         self._reranker = reranker
         self._candidates = rerank_candidates(top_k, candidates)
-        self._per_search = max(per_search, self._candidates)
-        self._rrf_k = rrf_k
+        self._quota_min_score = quota_min_score
+
+    def find(self, question: str, limit: int) -> List[ChunkSource]:
+        """The search itself: the best `limit` chunks, before reranking."""
+        raise NotImplementedError
 
     def _retrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
         question = query_bundle.query_str
+        if not self._reranker:
+            return sources_to_nodes(self.find(question, self._top_k))
+        found = self.find(question, self._candidates)
+        if self._quota_min_score is None:
+            return sources_to_nodes(self._reranker.rerank(question, found, self._top_k))
+        ranked = self._reranker.rerank(question, found, len(found))
+        return sources_to_nodes(select(ranked, self._top_k, self._quota_min_score))
+
+    def retrieve_parts(self, question: str, parts: Sequence[str]) -> List[NodeWithScore]:
+        """
+        For a question split into sub-questions: searches and reranks the whole question and each part, then
+        chooses from all the results together. The whole question is included because a part can lose a detail.
+        """
+        queries = [question, *parts]
+        if not self._reranker:
+            fused = rrf_fuse([self.find(query, self._top_k) for query in queries], k=RRF_K)
+            return sources_to_nodes(fused[: max(self._top_k, len(parts))])
+        results = []
+        for query in queries:
+            found = self.find(query, self._candidates)
+            results.append(self._reranker.rerank(query, found, len(found)))
+        return sources_to_nodes(select_for_parts(question, parts, results, self._top_k, self._quota_min_score))
+
+
+class PgVectorRetriever(_ChunkRetriever):
+    """Vector search (VectorRetrieverService, pgvector) as a LlamaIndex retriever."""
+
+    def find(self, question: str, limit: int) -> List[ChunkSource]:
+        return self._service.search(question, user_id=self._user_id, top_k=limit, document_ids=self._document_ids)
+
+
+class HybridRetriever(_ChunkRetriever):
+    """
+    Hybrid search, with the same interface as PgVectorRetriever: the vector search and the keyword search each
+    return `per_search` chunks (default 20), and Reciprocal Rank Fusion merges the two lists
+    (app/services/hybrid_search.py). The best of the fused list go on to the reranker, or straight to the LLM.
+    Each chunk keeps its cosine similarity in similarity_score; metadata gets "rrf_score",
+    "keyword_score" (if the keyword search found it) and "rerank_score" (if reranked).
+    """
+
+    def __init__(self, *args, per_search: int = HYBRID_CANDIDATES, rrf_k: int = RRF_K, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._per_search = max(per_search, self._candidates)
+        self._rrf_k = rrf_k
+
+    def find(self, question: str, limit: int) -> List[ChunkSource]:
         vector_hits, keyword_hits = self._service.hybrid_search(
-            question, user_id=self._user_id, top_k=self._per_search, document_ids=self._document_ids,
+            question, user_id=self._user_id, top_k=max(self._per_search, limit), document_ids=self._document_ids,
         )
-        fused = rrf_fuse([vector_hits, keyword_hits], k=self._rrf_k)
-        if self._reranker:
-            sources = self._reranker.rerank(question, fused[: self._candidates], self._top_k)
-        else:
-            sources = fused[: self._top_k]
-        return sources_to_nodes(sources)
+        return rrf_fuse([vector_hits, keyword_hits], k=self._rrf_k)[:limit]
 
 
 def node_to_source(node: NodeWithScore) -> ChunkSource:
@@ -260,6 +266,9 @@ class RAGChatEngine(CondensePlusContextChatEngine):
     # Set it to stop a running stream_chat (e.g. the client disconnected)
     cancel_event: Optional[threading.Event] = None
     guardrails: Optional[guards.Guardrails] = None
+    # Splits a question that asks for several things into sub-questions; None = search every question as it is
+    decompose_llm: Optional[LLM] = None
+    sub_questions: Sequence[str] = ()  # of the current question, empty if it wasn't split
     language: str = "en"  # of the refusal
     # guardrails.OFF_TOPIC or NOT_FOUND once the question is refused
     refusal: Optional[str] = None
@@ -284,7 +293,7 @@ class RAGChatEngine(CondensePlusContextChatEngine):
     def _get_nodes(self, message: str) -> List[NodeWithScore]:
         if self.refusal is not None:
             return []
-        nodes = super()._get_nodes(message)
+        nodes = self._search(message)
         if self.guardrails is None:
             return nodes
         # "Summarize the document" matches no single chunk well, so only an empty result stops it
@@ -292,6 +301,19 @@ class RAGChatEngine(CondensePlusContextChatEngine):
             return nodes
         self.refusal = guards.NOT_FOUND
         return []  # the chunks were not used, so they are not shown as sources
+
+    def _search(self, message: str) -> List[NodeWithScore]:
+        # `message` is the standalone question: a follow-up was already rewritten
+        if self.decompose_llm is not None and not self._overview:
+            parts = decompose(message, self.decompose_llm)
+            if len(parts) > 1:
+                self.sub_questions = parts
+                # Runs before the answer prompt is built, so the LLM also sees the parts it has to cover
+                self._context_prompt_template = PromptTemplate(
+                    self._context_prompt_template.template + parts_instruction(parts)
+                )
+                return self._retriever.retrieve_parts(message, parts)
+        return super()._get_nodes(message)
 
     def _get_response_synthesizer(self, chat_history: List[ChatMessage], streaming: bool = False):
         if self.refusal is not None:
@@ -328,12 +350,15 @@ def build_chat_engine(
     system_prompt: str = "",
     guardrails: Optional[guards.Guardrails] = None,
     language: str = "en",
+    decompose_llm: Optional[LLM] = None,
 ) -> RAGChatEngine:
     """
     `history` is the user's stored conversation (oldest first), each message tagged with its document scope.
     The engine's memory is built from it for this one request; saving the new turn is up to the caller.
     Without `guardrails` there is no topic check and no retrieval gate; the rules in CONTEXT_PROMPT always apply.
     `language` ('bg' or 'en') is the language of the refusals.
+    With `decompose_llm`, a question that asks for several things is split and searched part by part; the
+    retriever must then have retrieve_parts (PgVectorRetriever and HybridRetriever do).
     """
     scope = scope_of(document_ids)
     engine = RAGChatEngine.from_defaults(
@@ -350,4 +375,5 @@ def build_chat_engine(
     engine.cancel_event = threading.Event()
     engine.guardrails = guardrails
     engine.language = language
+    engine.decompose_llm = decompose_llm
     return engine
