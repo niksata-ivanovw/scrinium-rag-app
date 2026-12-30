@@ -15,12 +15,12 @@ def ids(sources):
 
 # --- keyword_query ---------------------------------------------------------------------------------------
 
-def test_keyword_query_joins_content_words_with_or():
-    assert keyword_query("Who painted the Mona Lisa?") == "painted or mona or lisa"
+def test_keyword_query_keeps_content_words():
+    assert keyword_query("Who painted the Mona Lisa?") == "painted mona lisa"
 
 
 def test_keyword_query_bulgarian_drops_stopwords_and_keeps_numbers():
-    assert keyword_query("Колко точки получава човекът на позиция 4?") == "точки or получава or човекът or позиция or 4"
+    assert keyword_query("Колко точки получава човекът на позиция 4?") == "точки получава човекът позиция 4"
 
 
 def test_keyword_query_lowercases_and_removes_duplicates():
@@ -28,8 +28,8 @@ def test_keyword_query_lowercases_and_removes_duplicates():
 
 
 def test_keyword_query_drops_operators_the_user_typed():
-    # quotes, "-" and "or" would otherwise become phrase, NOT and OR operators in websearch_to_tsquery
-    assert keyword_query('"Red Bull" -race or rules') == "red or bull or race or rules"
+    # only the words themselves go to stemmed_tsquery
+    assert keyword_query('"Red Bull" -race or rules') == "red bull race rules"
 
 
 def test_keyword_query_drops_single_letters_but_not_digits():

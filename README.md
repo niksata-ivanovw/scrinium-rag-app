@@ -20,7 +20,7 @@ question, whichever interface language you choose.
 - **Search scope:** search all documents or just the ones you pick.
 - **Multiple chats:** streamed answers, follow-up questions, stop and regenerate. Chats are saved, can be
   renamed or deleted, and each has its own search scope.
-- **Hybrid search (optional):** combines search by meaning with search by exact words, which helps with
+- **Hybrid search (optional):** combines search by meaning with search by the words of the question, which helps with
   names, numbers and rare terms.
 - **Settings:** passages per question, hybrid search, reranking, the system prompt and the answer model, which can be
   installed from the app.
