@@ -14,11 +14,12 @@ import { LanguageSwitch } from '../components/LanguageSwitch';
 
 const PROMPT_MAX = 4000;
 
-type Draft = Pick<UserSettings, 'top_k' | 'hybrid_enabled' | 'rerank_enabled' | 'system_prompt' | 'answer_model'>;
+type Draft = Pick<UserSettings, 'top_k' | 'hybrid_enabled' | 'decompose_enabled' | 'rerank_enabled' | 'system_prompt' | 'answer_model'>;
 
 const toDraft = (s: UserSettings): Draft => ({
   top_k: s.top_k,
   hybrid_enabled: s.hybrid_enabled,
+  decompose_enabled: s.decompose_enabled,
   rerank_enabled: s.rerank_enabled,
   system_prompt: s.system_prompt,
   answer_model: s.answer_model,
@@ -240,6 +241,22 @@ export const SettingsPage: React.FC = () => {
                   checked={draft.hybrid_enabled}
                   onChange={(value) => change({ hybrid_enabled: value })}
                   label={t.settings.hybrid}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-text">
+                <div className="setting-name">{t.settings.decompose}</div>
+                <p className="setting-desc">
+                  {t.settings.decomposeDesc}
+                </p>
+              </div>
+              <div className="setting-control">
+                <Switch
+                  checked={draft.decompose_enabled}
+                  onChange={(value) => change({ decompose_enabled: value })}
+                  label={t.settings.decompose}
                 />
               </div>
             </div>

@@ -12,6 +12,8 @@ class SettingsResponse(BaseModel):
     rerank_available: bool
     # Vector search and keyword search, fused (Reciprocal Rank Fusion), before the reranker
     hybrid_enabled: bool
+    # Split a question that asks for several things and search each part on its own
+    decompose_enabled: bool
     # The prompt in use: the user's own, or the default
     system_prompt: str
     default_system_prompt: str
@@ -24,6 +26,7 @@ class SettingsUpdate(BaseModel):
     top_k: Optional[int] = Field(default=None, ge=1, le=10)
     rerank_enabled: Optional[bool] = None
     hybrid_enabled: Optional[bool] = None
+    decompose_enabled: Optional[bool] = None
     system_prompt: Optional[str] = Field(default=None, max_length=4000, description="Empty or the default prompt resets it")
     answer_model: Optional[str] = Field(default=None, description="An installed model; the default model's name resets it")
 

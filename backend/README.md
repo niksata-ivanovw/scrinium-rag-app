@@ -23,6 +23,8 @@ The web interface is in [`../frontend`](../frontend/README.md).
 | **Retrieval** | Exact cosine similarity search over the chunks the user is allowed to search. It fetches 8 candidate chunks (2 × `top_k` when `top_k` is above 4). |
 | **Hybrid search** (optional, per user) | Runs the vector search and a PostgreSQL full-text (keyword) search, 20 chunks each, and merges the two lists with Reciprocal Rank Fusion. The best 8 fused chunks (2 × `top_k` when `top_k` is above 4) go on to the reranker. See [Hybrid search](#hybrid-search). |
 | **Reranking** | A cross-encoder (`bge-reranker-v2-m3`) reads the question together with each candidate and keeps the best `top_k` (default 4) for the answer. |
+| **Document quota** | The best chunk of every document that scores at least `DOC_QUOTA_MIN_SCORE` gets one of the `top_k` places first. See [Questions about several documents](#questions-about-several-documents). |
+| **Question splitting** (optional, per user) | Searches each part of a multi-part question on its own. |
 | **Chat engine** | LlamaIndex condense-plus-context: rewrites a follow-up into a standalone question, retrieves chunks, and answers only from them, in the question's language. |
 | **Guardrails** | Refuse small talk, questions about the assistant, requests for code and questions the documents don't cover. See [Guardrails](#guardrails). |
 
@@ -50,6 +52,8 @@ backend/
 │       ├── document_repository.py
 │       ├── retriever.py         # pgvector search and full-text (keyword) search
 │       ├── hybrid_search.py     # Keyword query from a question, Reciprocal Rank Fusion
+│       ├── query_decomposition.py # Splits multi-part questions into sub-questions
+│       ├── result_selection.py  # Which reranked chunks go to the model: document quota, sub-questions
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
 │       ├── ocr.py               # Reads scanned PDF pages with a vision model in Ollama
@@ -199,6 +203,7 @@ These variables control retrieval and the [guardrails](#guardrails):
 | Variable | Default | Purpose |
 |---|---|---|
 | `RERANK_ENABLED` | `1` | `0` turns the reranker off: plain vector search, and about 1.2 GB less memory. |
+| `DOC_QUOTA_MIN_SCORE` | `0.1` | Lowest reranker score with which a document's best chunk gets a place. `0` turns the quota off. |
 | `OCR_ENABLED` | `1` | `0` turns OCR off: scanned pages are skipped. |
 | `OCR_MODEL` | `qwen3.5:9b` | The Ollama model that reads scanned pages. It must be installed and able to read images. |
 | `GUARDRAIL_CLASSIFIER` | `1` | `0` turns the topic check off. |
@@ -237,7 +242,7 @@ Everything else needs the header `Authorization: Bearer <token>`.
 | `DELETE /documents/{id}` | Delete a document, its chunks and its stored file. |
 | `POST /auth/change-password` | Change your password (`current_password`, `new_password`). |
 | `POST /auth/delete-account` | Delete your account with its documents, stored files, chats and settings (body `{"password": "..."}`). |
-| `GET /settings` | Your settings: passages per question, hybrid search, reranker, system prompt, answer model. |
+| `GET /settings` | Your settings: passages per question, hybrid search, question splitting, reranker, system prompt, answer model. |
 | `PATCH /settings` | Change some of them. An answer model must be installed (`409` otherwise). |
 | `GET /settings/models` | Installed Ollama models, plus the suggested ones that are not installed yet. |
 | `POST /settings/models/pull` | Install a model; streams Ollama's download progress as NDJSON. |
@@ -365,7 +370,7 @@ running). Nothing is saved when it is `unavailable`, so the next visit tries aga
 ### Settings
 
 Each account has its own settings (migration `0005`): how many passages the model gets per question (1 to 10,
-default 4), whether hybrid search is used (migration `0007`, off by default), whether the reranker is used (only if
+default 4), whether hybrid search is used (migration `0007`, off by default), whether multi-part questions are split (migration `0010`, off by default), whether the reranker is used (only if
 the server started with it, see `RERANK_ENABLED`), the system
 prompt (the default one from `chat_service.py` until the user edits it; the separate rules to answer only from
 the retrieved excerpts and to refuse unrelated requests are not editable) and the model that writes the answers. Embedding models such as `bge-m3`
@@ -450,6 +455,47 @@ Migration `0008` replaces `content_tsv` and fills it for the existing chunks (it
 and PostgreSQL keeps it up to date for new chunks. No re-ingest is needed. Apply it together with the code: the
 older code doesn't stem the question, so it would miss matches in the new column.
 
+## Questions about several documents
+
+Two steps after the search help questions such as "compare X and Y" or "which documents mention Z". Neither gives the
+model more chunks than `top_k` (except one per sub-question if there are more of those), so the prompt doesn't grow.
+
+**Document quota** (`app/services/result_selection.py`). After reranking, the best chunk of each document that scores at
+least `DOC_QUOTA_MIN_SCORE` gets a place first, then the best remaining chunks fill the rest. It needs the reranker.
+
+**Question splitting** (`app/services/query_decomposition.py`; Settings, off by default). Questions without a conjunction,
+a comparison word or a second question mark are never split and cost nothing extra. For the others the answer model
+decides, and writes 2 to 4 sub-questions. Sub-questions that point at another part ("which of the two...") are dropped.
+The whole question and each part are searched and reranked separately. A chunk keeps its best score, and the best chunk
+of every part gets a place. If splitting fails, the question is searched as it is.
+
+**Results** (29 December 2026, vector search, reranker, `top_k` 4, judged by `gemma4:12b`, one run each):
+
+| Set | Settings | Correct | Faithfulness | Needed passages found |
+|---|---|---|---|---|
+| `bg_multi` (20) | 8 candidates, neither step | 9 | 0.85 | 0.68 |
+| `bg_multi` | 12 candidates, quota | 11 | 0.85 | 0.77 |
+| `bg_multi` | 12 candidates, splitting | 12 | 0.80 | 0.79 |
+| `bg_multi` | 12 candidates, both | 11 | 0.85 | 0.79 |
+| `bg_hard` (60) | 8 candidates, neither step | 49 | 0.93 | – |
+| `bg_hard` | 12 candidates, both | 46 | 0.97 | – |
+| `bg`, the 47 questions whose chunks change or that are split | 8 candidates, neither step | 42 | 0.91 | – |
+| `bg`, the same 47 | 12 candidates, both | 44 | 0.96 | – |
+
+- **No clear gain.** Differences of 2 or 3 questions are within the noise: one question changed its verdict with an
+  identical context. Splitting therefore stays off by default.
+- **The quota at 0.1 changed no chunk on `bg_multi`.** Documents rarely lose their place to another one; the missing
+  ones aren't among the candidates or score near 0. Below 0.1 it swaps in chunks that don't answer the question.
+- **More candidates** (12 instead of 8) raised the passages found on `bg_multi` from 0.72 to 0.77 in search-only runs.
+  The app still uses 8, because 12 wasn't judged on its own on the other sets.
+- **Hybrid search with stemming** gave mixed search results on `bg_multi`: worse with 8 and 12 candidates, better with 20.
+- **Still wrong:** 7 `bg_multi` questions in all four runs, mostly "which authors ...", and 10 of the 15 chained `bg_hard`
+  questions, where the second search depends on the first answer.
+- The retrieval gate refused two answerable `bg_multi` questions, because no single chunk matches them well. With
+  splitting, one of the two was answered.
+- The splitter prompt was chosen after a stricter one lost useful splits on `bg_multi`, so its results there are a
+  little optimistic.
+
 ## Guardrails
 
 The chat should only answer from the user's documents. Three layers see to that (`app/services/guardrails.py`):
@@ -479,9 +525,9 @@ determined user can get, and don't put secrets in it.
 
 ## Tests
 
-Unit tests for the keyword query, the fusion, the hybrid retriever, the stemmer, the guardrails, the suggested
-questions and the OCR of scanned pages. They need no models or Ollama. The stemmer tests need the database with
-migration `0008` and are skipped without it:
+Unit tests for the keyword query, the fusion, the hybrid retriever, the stemmer, question splitting, the document
+quota, the guardrails, the suggested questions and the OCR of scanned pages. They need no models or Ollama. The stemmer
+tests need the database with migration `0008` and are skipped without it:
 
 ```bash
 python -m pytest tests
@@ -525,6 +571,8 @@ again or restore the database backup.
 |---|---|
 | `mini_wikipedia` | English questions from [`rag-datasets/rag-mini-wikipedia`](https://huggingface.co/datasets/rag-datasets/rag-mini-wikipedia), each passage stored as its own DOCX file. Reviewed against the passages, with defective questions dropped or corrected. |
 | `bg` | 92 Bulgarian questions over 25 documents: your own literature essays and a race regulation, plus 18 Bulgarian Wikipedia articles. 8 of the articles have questions; 10 are distractors about similar authors (Dubarova, Fotev, Debelyanov, ...), so retrieval must find the right document among related ones. Generated with Ragas, then reviewed. |
+| `bg_hard` | 60 hand-written questions about the `bg` documents: chained, multi-part, unnamed subject, no answer. Uses the `bg` account. |
+| `bg_multi` | 20 hand-written questions that need 2 to 4 of the `bg` documents: comparisons, "which documents", aggregations. Each names the passages it needs (`evidence`). Uses the `bg` account. |
 | `bg_scan` | 15 hand-written questions on 13 scanned Bulgarian PDFs, each with one defect (low resolution, tilted, turned, noisy, faded, photographed...). Made by `evaluation/build_ocr_testset.py` from `eval_documents/bg_wiki`; ingesting it runs OCR. |
 
 The documents, question sets, results, credentials and MLflow data are **ignored by Git**, so a fresh clone
@@ -544,6 +592,8 @@ large Ollama models out of memory at the same time.
 | `context_precision` | Are the useful chunks ranked above the others? |
 | `retrieval_hit_at_k` | Was at least one correct **file** among the chunks the model got (after reranking)? |
 | `retrieval_all_gold_at_k` | Were all the correct files retrieved? |
+| `retrieval_doc_coverage` | Mean share of a question's correct files that were retrieved. |
+| `retrieval_evidence_coverage` | The same, but a file counts only if a chunk with a needed passage was retrieved. Only for sets with `evidence`. |
 | `guardrail_refusals` | How many questions the topic check or the retrieval gate stopped. On these datasets it should be 0. |
 
 A file hit doesn't mean the right passage was retrieved. This matters for long documents with many chunks.
@@ -728,6 +778,9 @@ Without `--rerank` the runner uses plain vector search, as the app did before th
 | `--rerank` | Rerank with `bge-reranker-v2-m3`, as the app does. |
 | `--candidates N` | With `--rerank`: the least number of chunks the reranker chooses from (default 8); 2 × `--top-k` if that is more. |
 | `--hybrid` | Hybrid search (vector + keyword, fused with RRF), as the app's Hybrid search setting. |
+| `--decompose` | Split multi-part questions, as the app's setting. |
+| `--doc-quota SCORE` | The per-document quota, as `DOC_QUOTA_MIN_SCORE` in the app (`0.1`). Off by default here, to compare with older runs. |
+| `--retrieval-only` | Only search, without answers or judge: the retrieval metrics in seconds. |
 | `--no-guardrails` | Without the topic check and the retrieval gate. The runs before December 25, 2026 had neither. The rules in the prompt stay. |
 | `--label TEXT` | Added to the run name, for example `rerank` gives `baseline-bg-rerank`. |
 | `--predict-only` | Answer the questions without judging them. |
@@ -745,6 +798,8 @@ can change the results. It stops if a required file hasn't been ingested.
 | `MLFLOW_TRACKING_URI` | `http://127.0.0.1:5000` |
 | `EVAL_JUDGE_MODEL` | `openai:/gemma4:12b` |
 | `EVAL_JUDGE_BASE_URL` | `http://localhost:11434/v1/chat/completions` (Ollama's OpenAI-compatible endpoint) |
+
+`evaluation/tune_doc_quota.py` compares quota thresholds, candidate numbers and splitting without writing answers.
 
 ### Results so far
 

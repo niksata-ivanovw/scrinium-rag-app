@@ -16,11 +16,15 @@ Everything is logged to the MLflow server (MLFLOW_TRACKING_URI, default http://1
                retrieval_hit_at_k (a gold file was retrieved), retrieval_all_gold_at_k (all of them
                were; differs only for questions with several gold files), guardrail_refusals
                (questions the topic check or the retrieval gate stopped), failed_predictions,
-               missing_scores
+               missing_scores;
+               retrieval_doc_coverage (mean share of a question's gold files that were retrieved),
+               retrieval_evidence_coverage (the same, but a file only counts if a chunk with the
+               needed passage was retrieved; only for datasets with "evidence", such as bg_multi)
   - artifacts: results CSV, one row per question: question, answer, context, ground_truth,
                each score with the judge's reason, and which metrics failed
 
-Run names: baseline-<dataset> (all questions), pilot-<dataset> (--limit), predict-only-<dataset>.
+Run names: baseline-<dataset> (all questions), pilot-<dataset> (--limit), predict-only-<dataset>,
+retrieval-only-<dataset>.
 A run with a missing answer or score is renamed incomplete-..., marked FAILED and exits with an
 error: its means leave out the missing rows, so they are not a result.
 
@@ -31,13 +35,17 @@ Usage (from backend/):
     .venv/bin/python evaluation/run_baseline.py --dataset mini_wikipedia --predict-only   # no judge
     .venv/bin/python evaluation/run_baseline.py --dataset bg --rerank --top-k 4 --label rerank   # as the app
     .venv/bin/python evaluation/run_baseline.py --dataset bg --hybrid --rerank --top-k 4 --label hybrid-rerank
+    .venv/bin/python evaluation/run_baseline.py --dataset bg_multi --rerank --top-k 4 --retrieval-only    # seconds
+    .venv/bin/python evaluation/run_baseline.py --dataset bg_multi --rerank --top-k 4 --decompose --doc-quota 0.1
 """
 import argparse
 import gc
 import hashlib
 import json
 import os
+import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -61,7 +69,7 @@ import mlflow
 import ollama
 import pandas as pd
 import torch
-from llama_index.core.schema import MetadataMode
+from llama_index.core.schema import MetadataMode, QueryBundle
 from llama_index.llms.ollama import Ollama
 
 from app.dependencies import DatabasePool
@@ -71,9 +79,10 @@ from app.services.ingestion_service import CHUNK_SETTINGS
 from app.services.guardrails import Guardrails, config_from_env, detect_language
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K
 from app.services.llm_models import make_classifier_llm
+from app.services.query_decomposition import decompose
 from app.services.reranker import RERANK_CANDIDATES, RERANK_MODEL, build_reranker
 from app.services.retriever import VectorRetrieverService
-from eval_accounts import ACCOUNTS
+from eval_accounts import ACCOUNTS, SHARED_DOCUMENTS
 
 
 LLM_MODEL = "qwen3.5:9b"
@@ -104,6 +113,7 @@ def load_questions(dataset: str, limit: int | None) -> list[dict]:
 
 def eval_email(dataset: str) -> str:
     """No fallback to another dataset's account: the run would search the wrong documents."""
+    dataset = SHARED_DOCUMENTS.get(dataset, dataset)
     if dataset not in ACCOUNTS:
         raise SystemExit(f"No eval account for {dataset!r}. Add it to evaluation/eval_accounts.py.")
     variable = f"EVAL_USER_EMAIL{ACCOUNTS[dataset][1]}"
@@ -114,6 +124,22 @@ def eval_email(dataset: str) -> str:
 
 def gold_files_of(question: dict) -> list[str]:
     return question.get("gold_files") or [question["gold_file"]]
+
+
+def normalized(text: str) -> str:
+    return re.sub(r"\s+", " ", text).casefold()
+
+
+def evidence_found(question: dict, chunks: list[dict]) -> dict[str, bool]:
+    """
+    For each gold file, whether a retrieved chunk of it has the needed passage. A question's "evidence" maps each
+    gold file to passages copied from it, any one of which is enough.
+    """
+    found = {}
+    for file, passages in question.get("evidence", {}).items():
+        texts = [normalized(c["text"]) for c in chunks if c["file_name"] == file]
+        found[file] = any(normalized(p) in text for p in passages for text in texts)
+    return found
 
 
 def find_corpus(email: str) -> tuple[int, dict[str, int]]:
@@ -146,7 +172,7 @@ def check_corpus(dataset: str, corpus: dict[str, int], questions: list[dict]) ->
     missing = sorted({f for q in questions for f in gold_files_of(q) if not corpus.get(f)})
     if missing:
         raise SystemExit(f"Gold files not ingested for the {dataset} eval account: {missing}")
-    folder = ROOT / "eval_documents" / dataset
+    folder = ROOT / "eval_documents" / SHARED_DOCUMENTS.get(dataset, dataset)
     expected = {p.name for p in folder.iterdir()} if folder.is_dir() else set()
     unexpected = sorted(set(corpus) - expected)
     if unexpected:
@@ -159,12 +185,15 @@ class Pipeline:
     """The app's chat engine for one account: single turn, all of the account's documents."""
 
     def __init__(self, user_id: int, top_k: int, rerank: bool = False, candidates: int = RERANK_CANDIDATES,
-                 hybrid: bool = False, guardrails: bool = True):
+                 hybrid: bool = False, guardrails: bool = True, decompose: bool = False,
+                 doc_quota: float | None = None):
         self.user_id = user_id
         # As the app's "hybrid search" setting: vector + keyword search fused with RRF before the reranker
         self.retriever_class = HybridRetriever if hybrid else PgVectorRetriever
         self.top_k = top_k
         self.candidates = candidates
+        self.decompose = decompose  # as the app's "split multi-part questions" setting
+        self.doc_quota = doc_quota  # as DOC_QUOTA_MIN_SCORE in the app; None = no quota
         self.retriever_service = VectorRetrieverService(DatabasePool(), build_embed_model())
         # As in the app (app/main.py): the search fetches `candidates` chunks, the reranker keeps top_k
         self.reranker = build_reranker() if rerank else None
@@ -177,25 +206,47 @@ class Pipeline:
             classifier = make_classifier_llm(config.classifier_model or LLM_MODEL) if config.classifier_enabled else None
             self.guardrails = Guardrails(config, classifier)
 
+    def retriever(self):
+        return self.retriever_class(self.retriever_service, user_id=self.user_id, top_k=self.top_k,
+                                    reranker=self.reranker, candidates=self.candidates,
+                                    quota_min_score=self.doc_quota)
+
+    @staticmethod
+    def _chunks(nodes) -> list[dict]:
+        return [
+            {
+                "file_name": node.node.metadata.get("file_name"),
+                "score": node.score,
+                # The text exactly as the LLM saw it, including the metadata lines
+                "text": node.node.get_content(metadata_mode=MetadataMode.LLM),
+            }
+            for node in nodes
+        ]
+
+    def retrieve(self, question: str) -> dict:
+        """Only the search, as the app does it for a question the guardrails let through: no answer."""
+        started = time.perf_counter()
+        parts = decompose(question, self.llm) if self.decompose else [question]
+        if len(parts) > 1:
+            nodes = self.retriever().retrieve_parts(question, parts)
+        else:
+            nodes = self.retriever().retrieve(QueryBundle(question))
+        return {"answer": "", "chunks": self._chunks(nodes), "sub_questions": parts if len(parts) > 1 else [],
+                "seconds": round(time.perf_counter() - started, 2)}
+
     @mlflow.trace(name="predict")
     def predict(self, question: str) -> dict:
-        retriever = self.retriever_class(self.retriever_service, user_id=self.user_id, top_k=self.top_k,
-                                      reranker=self.reranker, candidates=self.candidates)
-        engine = build_chat_engine(retriever, self.llm, history=[], condense_llm=self.llm,
-                                   guardrails=self.guardrails, language=detect_language(question))
+        started = time.perf_counter()
+        engine = build_chat_engine(self.retriever(), self.llm, history=[], condense_llm=self.llm,
+                                   guardrails=self.guardrails, language=detect_language(question),
+                                   decompose_llm=self.llm if self.decompose else None)
         response = engine.chat(question)
         return {
             "answer": response.response,
             "refusal": engine.refusal or "",  # why the guardrails refused the question, if they did
-            "chunks": [
-                {
-                    "file_name": node.node.metadata.get("file_name"),
-                    "score": node.score,
-                    # The text exactly as the LLM saw it, including the metadata lines
-                    "text": node.node.get_content(metadata_mode=MetadataMode.LLM),
-                }
-                for node in response.source_nodes
-            ],
+            "sub_questions": list(engine.sub_questions),
+            "seconds": round(time.perf_counter() - started, 2),
+            "chunks": self._chunks(response.source_nodes),
         }
 
 
@@ -299,7 +350,14 @@ def make_row(question: dict, output, scores: dict | None, error: str, trace_id: 
         "gold_file_rank": min(ranks) if ranks else None,  # best rank of any gold file
         "gold_file_retrieved": bool(ranks),
         "all_gold_files_retrieved": len(ranks) == len(gold_files),
+        "doc_coverage": len(ranks) / len(gold_files),
+        "sub_questions": " | ".join(output.get("sub_questions", [])),
+        "seconds": output.get("seconds"),
     }
+    evidence = evidence_found(question, chunks)
+    if evidence:
+        row["evidence_coverage"] = sum(evidence.values()) / len(evidence)
+        row["evidence_missing"] = ", ".join(file for file, found in evidence.items() if not found)
     errors = [error] if error else []
     if scores is not None:
         failed = []
@@ -367,6 +425,10 @@ def answer_all(pipeline: Pipeline, questions: list[dict]) -> list[tuple]:
     return answers
 
 
+def retrieval_only_rows(pipeline: Pipeline, questions: list[dict]) -> list[dict]:
+    return [make_row(q, pipeline.retrieve(q["question"]), None, "", "") for q in questions]
+
+
 def predict_only_rows(pipeline: Pipeline, questions: list[dict]) -> list[dict]:
     return [make_row(q, output, None, error, "") for q, output, error, _ in answer_all(pipeline, questions)]
 
@@ -393,9 +455,12 @@ def run(args):
             raise SystemExit(f"Not every id was found once in the {args.dataset} questions: {wanted}")
     user_id, corpus = find_corpus(eval_email(args.dataset))
     unexpected = check_corpus(args.dataset, corpus, questions)
-    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid, not args.no_guardrails)
+    pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid,
+                        not (args.no_guardrails or args.retrieval_only), args.decompose, args.doc_quota or None)
 
-    if args.predict_only:
+    if args.retrieval_only:
+        run_type, judge_name = "retrieval-only", "none"
+    elif args.predict_only:
         run_type, judge_name = "predict-only", "none"
     else:
         import judges
@@ -423,13 +488,17 @@ def run(args):
             "reranker": RERANK_MODEL if args.rerank else "none",
             "retrieval": f"hybrid (vector + keyword, RRF k={RRF_K}, {HYBRID_CANDIDATES} each)" if args.hybrid else "vector",
             "retrieval_candidates": rerank_candidates(args.top_k, args.candidates) if args.rerank else args.top_k,
+            "query_decomposition": "yes" if args.decompose else "no",
+            "doc_quota_min_score": args.doc_quota or "off",
             "guardrails": str(pipeline.guardrails.config) if pipeline.guardrails else "off",
             # The settings in the code now. Re-ingest after changing them (scripts/reingest.py),
             # or the stored chunks don't match what is logged here.
             **{f"chunk_{k}": v for k, v in CHUNK_SETTINGS.items()},
         })
 
-        if args.predict_only:
+        if args.retrieval_only:
+            rows = retrieval_only_rows(pipeline, questions)
+        elif args.predict_only:
             rows = predict_only_rows(pipeline, questions)
         else:
             judge_in_ollama = judges.JUDGE_BASE_URL.startswith(OLLAMA_URL)
@@ -453,8 +522,8 @@ def run(args):
             rows = rows_from_traces(list(result.tables["eval_results"]["trace_id"]), questions)
 
         table = pd.DataFrame(rows)
-        failed_predictions = int((table["answer"].str.strip() == "").sum())
-        missing_scores = 0 if args.predict_only else int(table[list(METRICS)].isna().sum().sum())
+        failed_predictions = 0 if args.retrieval_only else int((table["answer"].str.strip() == "").sum())
+        missing_scores = 0 if args.predict_only or args.retrieval_only else int(table[list(METRICS)].isna().sum().sum())
         complete = failed_predictions == 0 and missing_scores == 0
         if not complete:
             run_name = f"incomplete-{run_name}"
@@ -469,10 +538,15 @@ def run(args):
         mlflow.log_metrics({
             "retrieval_hit_at_k": float(table["gold_file_retrieved"].mean()),
             "retrieval_all_gold_at_k": float(table["all_gold_files_retrieved"].mean()),
+            "retrieval_doc_coverage": float(table["doc_coverage"].mean()),
+            "split_questions": int((table["sub_questions"] != "").sum()),
+            "median_seconds": float(table["seconds"].median()),
             "guardrail_refusals": int((table["refusal"] != "").sum()),
             "failed_predictions": failed_predictions,
             "missing_scores": missing_scores,
         })
+        if "evidence_coverage" in table:
+            mlflow.log_metric("retrieval_evidence_coverage", float(table["evidence_coverage"].mean()))
 
         print(f"Run {active_run.info.run_id} ({run_name})\nCSV: {csv_path}")
         if not complete:
@@ -482,7 +556,10 @@ def run(args):
                 "See the 'error' column in the CSV. Don't use this run's means."
             )
         mlflow.set_tag("complete", "true")
-        if not args.predict_only:
+        retrieval = {k: round(float(table[k].mean()), 3)
+                     for k in ("all_gold_files_retrieved", "doc_coverage", "evidence_coverage") if k in table}
+        print(f"Retrieval: {retrieval}, median {table['seconds'].median():.1f} s per question")
+        if not (args.predict_only or args.retrieval_only):
             print(f"Metrics: { {k: round(float(v), 3) for k, v in result.metrics.items()} }")
 
 
@@ -496,12 +573,19 @@ def main():
                         help="minimum chunks the reranker chooses from (with --rerank); 2 x top-k if that is more")
     parser.add_argument("--hybrid", action="store_true",
                         help="hybrid search (vector + keyword, fused with RRF), as the app's hybrid search setting")
+    parser.add_argument("--decompose", action="store_true",
+                        help="split multi-part questions into sub-questions, as the app's setting for it")
+    parser.add_argument("--doc-quota", type=float, default=0.0, metavar="SCORE",
+                        help="with --rerank: give a place to the best chunk of every document that scores at least "
+                             "SCORE, as DOC_QUOTA_MIN_SCORE in the app (default 0: off)")
     parser.add_argument("--no-guardrails", action="store_true",
                         help="without the topic check and the retrieval gate, as before they were added")
     parser.add_argument("--label", default="", help="added to the run name, e.g. chunk-overlap")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions (pilot)")
     parser.add_argument("--ids", help="only these question ids, comma-separated (pilot)")
     parser.add_argument("--predict-only", action="store_true", help="run the pipeline without the judge")
+    parser.add_argument("--retrieval-only", action="store_true",
+                        help="only search: no answers, guardrails or judge, just the retrieval metrics")
     run(parser.parse_args())
 
 

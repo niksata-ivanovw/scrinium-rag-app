@@ -8,3 +8,9 @@ ACCOUNTS = {
     "bg": ("eval-bench-bg@example.com", "_BG"),
     "bg_scan": ("eval-bench-bg-scan@example.com", "_BG_SCAN"),
 }
+
+# Question sets about the documents of another set: they use its account and its eval_documents folder
+SHARED_DOCUMENTS = {
+    "bg_hard": "bg",
+    "bg_multi": "bg",
+}

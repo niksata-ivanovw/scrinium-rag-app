@@ -1,3 +1,4 @@
+from typing import Optional
 import psycopg2.pool
 from fastapi import Request
 from llama_index.core.base.embeddings.base import BaseEmbedding
@@ -43,6 +44,10 @@ def get_reranker(request: Request):
 
 def get_guardrail_config(request: Request) -> GuardrailConfig:
     return request.app.state.guardrail_config
+
+def get_quota_min_score(request: Request) -> Optional[float]:
+    """The per-document quota's lowest reranker score (app/services/result_selection.py), None = no quota."""
+    return request.app.state.quota_min_score
 
 def get_storage_service(request: Request) -> MinioStorageService:
     return request.app.state.storage_service
