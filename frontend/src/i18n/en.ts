@@ -273,7 +273,7 @@ export const en: Dictionary = {
       'How many excerpts from your documents the model receives. More excerpts give fuller context, but a slower and less focused answer.',
     hybrid: 'Hybrid search',
     hybridDesc:
-      'Searches by meaning and by exact words at the same time, and combines the results. Helps with names, numbers and rare terms. Words are matched only in the exact form used in the question.',
+      'Searches by meaning and by the words of the question at the same time, and combines the results. Helps with names, numbers and rare terms. Other forms of the same word are usually found too.',
     decompose: 'Split multi-part questions',
     decomposeDesc:
       'When a question asks for several things, such as a comparison, each part is searched on its own. Helps with questions about more than one document, but those answers take longer.',
