@@ -69,8 +69,7 @@ import mlflow
 import ollama
 import pandas as pd
 import torch
-from llama_index.core.schema import MetadataMode, QueryBundle
-from llama_index.llms.ollama import Ollama
+from llama_index.core.schema import MetadataMode
 
 from app.dependencies import DatabasePool
 from app.services.chat_service import HybridRetriever, PgVectorRetriever, build_chat_engine, rerank_candidates
@@ -78,8 +77,7 @@ from app.services.embeddings import EMBED_MODEL, build_embed_model
 from app.services.ingestion_service import CHUNK_SETTINGS
 from app.services.guardrails import Guardrails, config_from_env, detect_language
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K
-from app.services.llm_models import make_classifier_llm
-from app.services.query_decomposition import decompose
+from app.services.llm_models import CONTEXT_WINDOW, make_classifier_llm, make_llm
 from app.services.reranker import RERANK_CANDIDATES, RERANK_MODEL, build_reranker
 from app.services.retriever import VectorRetrieverService
 from eval_accounts import ACCOUNTS, SHARED_DOCUMENTS
@@ -186,19 +184,20 @@ class Pipeline:
 
     def __init__(self, user_id: int, top_k: int, rerank: bool = False, candidates: int = RERANK_CANDIDATES,
                  hybrid: bool = False, guardrails: bool = True, decompose: bool = False,
-                 doc_quota: float | None = None):
+                 doc_quota: float | None = None, follow_up: bool = False):
         self.user_id = user_id
         # As the app's "hybrid search" setting: vector + keyword search fused with RRF before the reranker
         self.retriever_class = HybridRetriever if hybrid else PgVectorRetriever
         self.top_k = top_k
         self.candidates = candidates
         self.decompose = decompose  # as the app's "split multi-part questions" setting
+        self.follow_up = follow_up  # as the app's "second search" setting
         self.doc_quota = doc_quota  # as DOC_QUOTA_MIN_SCORE in the app; None = no quota
         self.retriever_service = VectorRetrieverService(DatabasePool(), build_embed_model())
         # As in the app (app/main.py): the search fetches `candidates` chunks, the reranker keeps top_k
         self.reranker = build_reranker() if rerank else None
         # Same settings as the app's startup (app/main.py); temperature is left unset there too
-        self.llm = Ollama(model=LLM_MODEL, base_url=OLLAMA_URL, request_timeout=120.0, thinking=False)
+        self.llm = make_llm(LLM_MODEL)
         # The app's topic check and retrieval gate, with the GUARDRAIL_... variables of this shell
         self.guardrails = None
         if guardrails:
@@ -226,25 +225,27 @@ class Pipeline:
     def retrieve(self, question: str) -> dict:
         """Only the search, as the app does it for a question the guardrails let through: no answer."""
         started = time.perf_counter()
-        parts = decompose(question, self.llm) if self.decompose else [question]
-        if len(parts) > 1:
-            nodes = self.retriever().retrieve_parts(question, parts)
-        else:
-            nodes = self.retriever().retrieve(QueryBundle(question))
-        return {"answer": "", "chunks": self._chunks(nodes), "sub_questions": parts if len(parts) > 1 else [],
-                "seconds": round(time.perf_counter() - started, 2)}
+        engine = self.engine(question, guardrails=None)
+        nodes = engine._get_nodes(question)
+        return {"answer": "", "chunks": self._chunks(nodes), "sub_questions": list(engine.sub_questions),
+                "second_query": engine.second_query, "seconds": round(time.perf_counter() - started, 2)}
+
+    def engine(self, question: str, guardrails):
+        return build_chat_engine(self.retriever(), self.llm, history=[], condense_llm=self.llm,
+                                 guardrails=guardrails, language=detect_language(question),
+                                 decompose_llm=self.llm if self.decompose else None,
+                                 follow_up_llm=self.llm if self.follow_up else None)
 
     @mlflow.trace(name="predict")
     def predict(self, question: str) -> dict:
         started = time.perf_counter()
-        engine = build_chat_engine(self.retriever(), self.llm, history=[], condense_llm=self.llm,
-                                   guardrails=self.guardrails, language=detect_language(question),
-                                   decompose_llm=self.llm if self.decompose else None)
+        engine = self.engine(question, self.guardrails)
         response = engine.chat(question)
         return {
             "answer": response.response,
             "refusal": engine.refusal or "",  # why the guardrails refused the question, if they did
             "sub_questions": list(engine.sub_questions),
+            "second_query": engine.second_query,
             "seconds": round(time.perf_counter() - started, 2),
             "chunks": self._chunks(response.source_nodes),
         }
@@ -352,6 +353,7 @@ def make_row(question: dict, output, scores: dict | None, error: str, trace_id: 
         "all_gold_files_retrieved": len(ranks) == len(gold_files),
         "doc_coverage": len(ranks) / len(gold_files),
         "sub_questions": " | ".join(output.get("sub_questions", [])),
+        "second_query": output.get("second_query", ""),
         "seconds": output.get("seconds"),
     }
     evidence = evidence_found(question, chunks)
@@ -456,7 +458,8 @@ def run(args):
     user_id, corpus = find_corpus(eval_email(args.dataset))
     unexpected = check_corpus(args.dataset, corpus, questions)
     pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid,
-                        not (args.no_guardrails or args.retrieval_only), args.decompose, args.doc_quota or None)
+                        not (args.no_guardrails or args.retrieval_only), args.decompose, args.doc_quota or None,
+                        args.follow_up)
 
     if args.retrieval_only:
         run_type, judge_name = "retrieval-only", "none"
@@ -489,6 +492,8 @@ def run(args):
             "retrieval": f"hybrid (vector + keyword, RRF k={RRF_K}, {HYBRID_CANDIDATES} each)" if args.hybrid else "vector",
             "retrieval_candidates": rerank_candidates(args.top_k, args.candidates) if args.rerank else args.top_k,
             "query_decomposition": "yes" if args.decompose else "no",
+            "second_search": "yes" if args.follow_up else "no",
+            "llm_context_window": CONTEXT_WINDOW,
             "doc_quota_min_score": args.doc_quota or "off",
             "guardrails": str(pipeline.guardrails.config) if pipeline.guardrails else "off",
             # The settings in the code now. Re-ingest after changing them (scripts/reingest.py),
@@ -540,6 +545,7 @@ def run(args):
             "retrieval_all_gold_at_k": float(table["all_gold_files_retrieved"].mean()),
             "retrieval_doc_coverage": float(table["doc_coverage"].mean()),
             "split_questions": int((table["sub_questions"] != "").sum()),
+            "second_searches": int((table["second_query"] != "").sum()),
             "median_seconds": float(table["seconds"].median()),
             "guardrail_refusals": int((table["refusal"] != "").sum()),
             "failed_predictions": failed_predictions,
@@ -575,6 +581,8 @@ def main():
                         help="hybrid search (vector + keyword, fused with RRF), as the app's hybrid search setting")
     parser.add_argument("--decompose", action="store_true",
                         help="split multi-part questions into sub-questions, as the app's setting for it")
+    parser.add_argument("--follow-up", action="store_true",
+                        help="search a second time for a missing fact, as the app's setting for it")
     parser.add_argument("--doc-quota", type=float, default=0.0, metavar="SCORE",
                         help="with --rerank: give a place to the best chunk of every document that scores at least "
                              "SCORE, as DOC_QUOTA_MIN_SCORE in the app (default 0: off)")

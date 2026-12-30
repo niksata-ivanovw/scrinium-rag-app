@@ -14,6 +14,8 @@ class SettingsResponse(BaseModel):
     hybrid_enabled: bool
     # Split a question that asks for several things and search each part on its own
     decompose_enabled: bool
+    # Search a second time for a fact that the first search didn't find
+    follow_up_enabled: bool
     # The prompt in use: the user's own, or the default
     system_prompt: str
     default_system_prompt: str
@@ -27,6 +29,7 @@ class SettingsUpdate(BaseModel):
     rerank_enabled: Optional[bool] = None
     hybrid_enabled: Optional[bool] = None
     decompose_enabled: Optional[bool] = None
+    follow_up_enabled: Optional[bool] = None
     system_prompt: Optional[str] = Field(default=None, max_length=4000, description="Empty or the default prompt resets it")
     answer_model: Optional[str] = Field(default=None, description="An installed model; the default model's name resets it")
 

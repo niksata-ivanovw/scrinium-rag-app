@@ -25,6 +25,7 @@ The web interface is in [`../frontend`](../frontend/README.md).
 | **Reranking** | A cross-encoder (`bge-reranker-v2-m3`) reads the question together with each candidate and keeps the best `top_k` (default 4) for the answer. |
 | **Document quota** | The best chunk of every document that scores at least `DOC_QUOTA_MIN_SCORE` gets one of the `top_k` places first. See [Questions about several documents](#questions-about-several-documents). |
 | **Question splitting** (optional, per user) | Searches each part of a multi-part question on its own. |
+| **Second search** (optional, per user) | Searches once more for a fact that the first search didn't find. See [Second search](#second-search). |
 | **Chat engine** | LlamaIndex condense-plus-context: rewrites a follow-up into a standalone question, retrieves chunks, and answers only from them, in the question's language. |
 | **Guardrails** | Refuse small talk, questions about the assistant, requests for code and questions the documents don't cover. See [Guardrails](#guardrails). |
 
@@ -53,6 +54,7 @@ backend/
 │       ├── retriever.py         # pgvector search and full-text (keyword) search
 │       ├── hybrid_search.py     # Keyword query from a question, Reciprocal Rank Fusion
 │       ├── query_decomposition.py # Splits multi-part questions into sub-questions
+│       ├── follow_up_search.py  # Second search for a fact the first one didn't find
 │       ├── result_selection.py  # Which reranked chunks go to the model: document quota, sub-questions
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
@@ -203,6 +205,7 @@ These variables control retrieval and the [guardrails](#guardrails):
 | Variable | Default | Purpose |
 |---|---|---|
 | `RERANK_ENABLED` | `1` | `0` turns the reranker off: plain vector search, and about 1.2 GB less memory. |
+| `LLM_CONTEXT_WINDOW` | `8192` | Tokens the answer model can hold: instructions, conversation, excerpts and answer. Less memory than the model's maximum. Excerpts that don't fit are left out, weakest first. OCR uses the same value, so a much lower one can cut off dense scanned pages. |
 | `DOC_QUOTA_MIN_SCORE` | `0.1` | Lowest reranker score with which a document's best chunk gets a place. `0` turns the quota off. |
 | `OCR_ENABLED` | `1` | `0` turns OCR off: scanned pages are skipped. |
 | `OCR_MODEL` | `qwen3.5:9b` | The Ollama model that reads scanned pages. It must be installed and able to read images. |
@@ -242,7 +245,7 @@ Everything else needs the header `Authorization: Bearer <token>`.
 | `DELETE /documents/{id}` | Delete a document, its chunks and its stored file. |
 | `POST /auth/change-password` | Change your password (`current_password`, `new_password`). |
 | `POST /auth/delete-account` | Delete your account with its documents, stored files, chats and settings (body `{"password": "..."}`). |
-| `GET /settings` | Your settings: passages per question, hybrid search, question splitting, reranker, system prompt, answer model. |
+| `GET /settings` | Your settings: passages per question, hybrid search, question splitting, second search, reranker, system prompt, answer model. |
 | `PATCH /settings` | Change some of them. An answer model must be installed (`409` otherwise). |
 | `GET /settings/models` | Installed Ollama models, plus the suggested ones that are not installed yet. |
 | `POST /settings/models/pull` | Install a model; streams Ollama's download progress as NDJSON. |
@@ -370,7 +373,7 @@ running). Nothing is saved when it is `unavailable`, so the next visit tries aga
 ### Settings
 
 Each account has its own settings (migration `0005`): how many passages the model gets per question (1 to 10,
-default 4), whether hybrid search is used (migration `0007`, off by default), whether multi-part questions are split (migration `0010`, off by default), whether the reranker is used (only if
+default 4), whether hybrid search is used (migration `0007`, off by default), whether multi-part questions are split (migration `0010`, off by default), whether a missing fact is searched for again (migration `0011`, off by default), whether the reranker is used (only if
 the server started with it, see `RERANK_ENABLED`), the system
 prompt (the default one from `chat_service.py` until the user edits it; the separate rules to answer only from
 the retrieved excerpts and to refuse unrelated requests are not editable) and the model that writes the answers. Embedding models such as `bge-m3`
@@ -480,6 +483,25 @@ of every part gets a place. If splitting fails, the question is searched as it i
   splitting, one of the two was answered.
 - The splitter prompt was chosen after a stricter one lost useful splits on `bg_multi`, so its results there are a
   little optimistic.
+
+## Second search
+
+Some questions need one answer before the next search is possible: "Where was the author of X born?" first has to find
+out who wrote X. With this setting on (`app/services/follow_up_search.py`; off by default), after the first search:
+
+1. If the reranker is sure that a chunk answers the question (a score of at least 0.98, `CLEAR_MATCH`; for a split
+   question, one for every part), nothing is checked. Without the reranker every question is checked.
+2. Otherwise the model reads the excerpts and says whether a fact is missing. If so, it writes one search question for
+   it, with the names it just read ("Where was Nikola Vaptsarov born?").
+3. That question goes through the normal search. Up to 4 new chunks are added to the `top_k` of the first search.
+
+There is never a third search. If the check fails, the question is answered from the first search. The retrieval gate
+looks only at the first search. The app shows the query under each source it found, as `metadata.follow_up_query` in
+the API.
+
+**Not evaluated in this version yet.** An earlier version (hybrid search with stemming, splitting and a different prompt
+together, 21 December 2026) answered 8 of the 15 chained `bg_hard` questions, against 2 without splitting and second
+search. The reranker's clear match had skipped the check for 6 of the 15, and 5 of those 6 were wrong.
 
 ## Guardrails
 
@@ -764,6 +786,7 @@ Without `--rerank` the runner uses plain vector search, as the app did before th
 | `--candidates N` | With `--rerank`: the least number of chunks the reranker chooses from (default 8); 2 × `--top-k` if that is more. |
 | `--hybrid` | Hybrid search (vector + keyword, fused with RRF), as the app's Hybrid search setting. |
 | `--decompose` | Split multi-part questions, as the app's setting. |
+| `--follow-up` | Search a second time for a missing fact, as the app's setting. |
 | `--doc-quota SCORE` | The per-document quota, as `DOC_QUOTA_MIN_SCORE` in the app (`0.1`). Off by default here, to compare with older runs. |
 | `--retrieval-only` | Only search, without answers or judge: the retrieval metrics in seconds. |
 | `--no-guardrails` | Without the topic check and the retrieval gate. The runs before December 25, 2026 had neither. The rules in the prompt stay. |
