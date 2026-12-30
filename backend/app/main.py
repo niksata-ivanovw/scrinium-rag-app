@@ -11,6 +11,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from app.services.llm_models import DEFAULT_ANSWER_MODEL, make_llm
 from app.services.embeddings import EMBED_MODEL, build_embed_model
+from app.services.follow_up_search import enabled_from_env as follow_up_from_env
 from app.services.guardrails import config_from_env
 from app.services.ocr import config_from_env as ocr_config_from_env
 from app.services.reranker import RERANK_MODEL, build_reranker
@@ -34,8 +35,10 @@ async def lifespan(app: FastAPI):
     # STARTUP
     app.state.guardrail_config = config_from_env()  # first, so a wrong value stops the server before the models load
     app.state.quota_min_score = quota_from_env()
+    app.state.follow_up_enabled = follow_up_from_env()
     logger.info("guardrails: %s", app.state.guardrail_config)
     logger.info("document quota: %s", app.state.quota_min_score or "off")
+    logger.info("second search: %s", "on" if app.state.follow_up_enabled else "off")
     logger.info("OCR for scanned PDF pages: %s", ocr_config_from_env())
     logger.info("initializing database, MinIO storage and models")
     app.state.db_pool = DatabasePool()

@@ -10,7 +10,7 @@ from llama_index.core.chat_engine.types import StreamingAgentChatResponse
 from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.llms.ollama import Ollama
 
-from app.dependencies import DatabasePool, get_db_pool, get_embed_model, get_guardrail_config, get_llm_client, get_quota_min_score, get_reranker
+from app.dependencies import DatabasePool, get_db_pool, get_embed_model, get_follow_up_enabled, get_guardrail_config, get_llm_client, get_quota_min_score, get_reranker
 from app.schemas.query import QueryRequest, QueryResponse
 from app.security import get_current_user_id
 from app.services import chat_history, llm_models, user_settings
@@ -49,7 +49,8 @@ def _start_turn(request: QueryRequest, user_id: int, db_pool: DatabasePool) -> c
 
 
 def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, db_pool, embed_model, llm, condense_llm,
-                 reranker, guardrail_config: GuardrailConfig, quota_min_score: Optional[float] = None):
+                 reranker, guardrail_config: GuardrailConfig, quota_min_score: Optional[float] = None,
+                 follow_up: bool = True):
     """The chat engine for this question, set up with the user's settings (Settings page)."""
     settings = user_settings.get(db_pool, user_id)
     if settings.answer_model:
@@ -63,6 +64,7 @@ def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, d
         document_ids=request.document_ids,
         reranker=reranker if settings.rerank_enabled else None,
         quota_min_score=quota_min_score,
+        more_for_lists=True,
     )
     classifier_llm = None
     if guardrail_config.classifier_enabled:
@@ -79,6 +81,7 @@ def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, d
         guardrails=Guardrails(guardrail_config, classifier_llm),
         language=request.language or detect_language(request.question),
         decompose_llm=condense_llm if settings.decompose_enabled else None,
+        follow_up_llm=condense_llm if follow_up else None,
     )
 
 
@@ -106,12 +109,13 @@ def handle_query(
         condense_llm: Ollama = Depends(get_condense_llm),
         guardrail_config: GuardrailConfig = Depends(get_guardrail_config),
         quota_min_score: Optional[float] = Depends(get_quota_min_score),
+        follow_up: bool = Depends(get_follow_up_enabled),
 ):
     """Non-streaming variant: returns the whole answer at once."""
     turn = _start_turn(request, user_id, db_pool)
     try:
         engine = _make_engine(request, user_id, turn, db_pool, embed_model, llm, condense_llm, reranker,
-                              guardrail_config, quota_min_score)
+                              guardrail_config, quota_min_score, follow_up)
         response = engine.chat(request.question)
         sources = [node_to_source(n) for n in response.source_nodes]
     except Exception as e:
@@ -133,6 +137,7 @@ def handle_query_stream(
         condense_llm: Ollama = Depends(get_condense_llm),
         guardrail_config: GuardrailConfig = Depends(get_guardrail_config),
         quota_min_score: Optional[float] = Depends(get_quota_min_score),
+        follow_up: bool = Depends(get_follow_up_enabled),
 ):
     """
     Streams the answer as NDJSON, one JSON object per line:
@@ -150,7 +155,7 @@ def handle_query_stream(
     # Retrieval and prompt setup run here, so failures still return a proper HTTP error.
     try:
         engine = _make_engine(request, user_id, turn, db_pool, embed_model, llm, condense_llm, reranker,
-                              guardrail_config, quota_min_score)
+                              guardrail_config, quota_min_score, follow_up)
         response: StreamingAgentChatResponse = engine.stream_chat(request.question)
     except Exception as e:
         _finish(db_pool, turn, "", "error", error=str(e))

@@ -49,5 +49,9 @@ def get_quota_min_score(request: Request) -> Optional[float]:
     """The per-document quota's lowest reranker score (app/services/result_selection.py), None = no quota."""
     return request.app.state.quota_min_score
 
+def get_follow_up_enabled(request: Request) -> bool:
+    """Whether a missing fact is searched for a second time (app/services/follow_up_search.py)."""
+    return request.app.state.follow_up_enabled
+
 def get_storage_service(request: Request) -> MinioStorageService:
     return request.app.state.storage_service

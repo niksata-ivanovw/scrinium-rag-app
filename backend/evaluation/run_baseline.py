@@ -186,7 +186,7 @@ class Pipeline:
 
     def __init__(self, user_id: int, top_k: int, rerank: bool = False, candidates: int = RERANK_CANDIDATES,
                  hybrid: bool = False, guardrails: bool = True, decompose: bool = False,
-                 doc_quota: float | None = None):
+                 doc_quota: float | None = None, follow_up: bool = False, more_for_lists: bool = False):
         self.user_id = user_id
         # As the app's "hybrid search" setting: vector + keyword search fused with RRF before the reranker
         self.retriever_class = HybridRetriever if hybrid else PgVectorRetriever
@@ -194,6 +194,8 @@ class Pipeline:
         self.candidates = candidates
         self.decompose = decompose  # as the app's "split multi-part questions" setting
         self.doc_quota = doc_quota  # as DOC_QUOTA_MIN_SCORE in the app; None = no quota
+        self.follow_up = follow_up  # as FOLLOW_UP_SEARCH in the app
+        self.more_for_lists = more_for_lists  # the app always does this
         self.retriever_service = VectorRetrieverService(DatabasePool(), build_embed_model())
         # As in the app (app/main.py): the search fetches `candidates` chunks, the reranker keeps top_k
         self.reranker = build_reranker() if rerank else None
@@ -209,7 +211,7 @@ class Pipeline:
     def retriever(self):
         return self.retriever_class(self.retriever_service, user_id=self.user_id, top_k=self.top_k,
                                     reranker=self.reranker, candidates=self.candidates,
-                                    quota_min_score=self.doc_quota)
+                                    quota_min_score=self.doc_quota, more_for_lists=self.more_for_lists)
 
     @staticmethod
     def _chunks(nodes) -> list[dict]:
@@ -239,12 +241,14 @@ class Pipeline:
         started = time.perf_counter()
         engine = build_chat_engine(self.retriever(), self.llm, history=[], condense_llm=self.llm,
                                    guardrails=self.guardrails, language=detect_language(question),
-                                   decompose_llm=self.llm if self.decompose else None)
+                                   decompose_llm=self.llm if self.decompose else None,
+                                   follow_up_llm=self.llm if self.follow_up else None)
         response = engine.chat(question)
         return {
             "answer": response.response,
             "refusal": engine.refusal or "",  # why the guardrails refused the question, if they did
             "sub_questions": list(engine.sub_questions),
+            "follow_up": engine.follow_up or "",  # the second search, if there was one
             "seconds": round(time.perf_counter() - started, 2),
             "chunks": self._chunks(response.source_nodes),
         }
@@ -352,6 +356,7 @@ def make_row(question: dict, output, scores: dict | None, error: str, trace_id: 
         "all_gold_files_retrieved": len(ranks) == len(gold_files),
         "doc_coverage": len(ranks) / len(gold_files),
         "sub_questions": " | ".join(output.get("sub_questions", [])),
+        "follow_up": output.get("follow_up", ""),
         "seconds": output.get("seconds"),
     }
     evidence = evidence_found(question, chunks)
@@ -456,7 +461,8 @@ def run(args):
     user_id, corpus = find_corpus(eval_email(args.dataset))
     unexpected = check_corpus(args.dataset, corpus, questions)
     pipeline = Pipeline(user_id, args.top_k, args.rerank, args.candidates, args.hybrid,
-                        not (args.no_guardrails or args.retrieval_only), args.decompose, args.doc_quota or None)
+                        not (args.no_guardrails or args.retrieval_only), args.decompose, args.doc_quota or None,
+                        args.follow_up, args.more_for_lists)
 
     if args.retrieval_only:
         run_type, judge_name = "retrieval-only", "none"
@@ -490,6 +496,8 @@ def run(args):
             "retrieval_candidates": rerank_candidates(args.top_k, args.candidates) if args.rerank else args.top_k,
             "query_decomposition": "yes" if args.decompose else "no",
             "doc_quota_min_score": args.doc_quota or "off",
+            "follow_up_search": "yes" if args.follow_up else "no",
+            "more_chunks_for_lists": "yes" if args.more_for_lists else "no",
             "guardrails": str(pipeline.guardrails.config) if pipeline.guardrails else "off",
             # The settings in the code now. Re-ingest after changing them (scripts/reingest.py),
             # or the stored chunks don't match what is logged here.
@@ -578,6 +586,10 @@ def main():
     parser.add_argument("--doc-quota", type=float, default=0.0, metavar="SCORE",
                         help="with --rerank: give a place to the best chunk of every document that scores at least "
                              "SCORE, as DOC_QUOTA_MIN_SCORE in the app (default 0: off)")
+    parser.add_argument("--follow-up", action="store_true",
+                        help="search a second time for a missing fact, as the app does")
+    parser.add_argument("--more-for-lists", action="store_true",
+                        help="up to twice --top-k chunks for questions that ask for a list, as the app does")
     parser.add_argument("--no-guardrails", action="store_true",
                         help="without the topic check and the retrieval gate, as before they were added")
     parser.add_argument("--label", default="", help="added to the run name, e.g. chunk-overlap")
@@ -586,7 +598,10 @@ def main():
     parser.add_argument("--predict-only", action="store_true", help="run the pipeline without the judge")
     parser.add_argument("--retrieval-only", action="store_true",
                         help="only search: no answers, guardrails or judge, just the retrieval metrics")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.follow_up and args.retrieval_only:
+        parser.error("--follow-up doesn't run with --retrieval-only")
+    run(args)
 
 
 if __name__ == "__main__":

@@ -20,11 +20,13 @@ The web interface is in [`../frontend`](../frontend/README.md).
 | **Parsers** | Turn DOCX and PDF files into paragraphs, headings and table rows. |
 | **OCR** | Reads the scanned pages of a PDF with the vision model in Ollama. See [Scanned PDFs](#scanned-pdfs). |
 | **Chunking** | Splits at headings first. Long sections are also split where the topic changes, measured with embeddings. Chunks aim for 300–1200 characters. Each chunk starts with a `document title > section` line and repeats up to 15% of the previous chunk of the same section. |
-| **Retrieval** | Exact cosine similarity search over the chunks the user is allowed to search. It fetches 8 candidate chunks (2 × `top_k` when `top_k` is above 4). |
-| **Hybrid search** (optional, per user) | Runs the vector search and a PostgreSQL full-text (keyword) search, 20 chunks each, and merges the two lists with Reciprocal Rank Fusion. The best 8 fused chunks (2 × `top_k` when `top_k` is above 4) go on to the reranker. See [Hybrid search](#hybrid-search). |
+| **Retrieval** | Exact cosine similarity search over the chunks the user is allowed to search. It fetches 12 candidate chunks (2 × `top_k` when `top_k` is above 6). |
+| **Hybrid search** (optional, per user) | Runs the vector search and a PostgreSQL full-text (keyword) search, 20 chunks each, and merges the two lists with Reciprocal Rank Fusion. The best 12 fused chunks (2 × `top_k` when `top_k` is above 6) go on to the reranker. See [Hybrid search](#hybrid-search). |
 | **Reranking** | A cross-encoder (`bge-reranker-v2-m3`) reads the question together with each candidate and keeps the best `top_k` (default 4) for the answer. |
 | **Document quota** | The best chunk of every document that scores at least `DOC_QUOTA_MIN_SCORE` gets one of the `top_k` places first. See [Questions about several documents](#questions-about-several-documents). |
 | **Question splitting** (optional, per user) | Searches each part of a multi-part question on its own. |
+| **More chunks for lists** | A question that asks for a list ("which authors ...") gets up to twice `top_k` chunks. |
+| **Second search** | Searches once more for a fact the first search didn't find. See [Second search](#second-search). |
 | **Chat engine** | LlamaIndex condense-plus-context: rewrites a follow-up into a standalone question, retrieves chunks, and answers only from them, in the question's language. |
 | **Guardrails** | Refuse small talk, questions about the assistant, requests for code and questions the documents don't cover. See [Guardrails](#guardrails). |
 
@@ -53,6 +55,7 @@ backend/
 │       ├── retriever.py         # pgvector search and full-text (keyword) search
 │       ├── hybrid_search.py     # Keyword query from a question, Reciprocal Rank Fusion
 │       ├── query_decomposition.py # Splits multi-part questions into sub-questions
+│       ├── follow_up_search.py  # Second search for a fact the first one didn't find
 │       ├── result_selection.py  # Which reranked chunks go to the model: document quota, sub-questions
 │       ├── reranker.py          # Cross-encoder reranking of the retrieved chunks
 │       ├── chat_service.py      # LlamaIndex chat engine, prompts, PgVectorRetriever and HybridRetriever
@@ -204,6 +207,7 @@ These variables control retrieval and the [guardrails](#guardrails):
 |---|---|---|
 | `RERANK_ENABLED` | `1` | `0` turns the reranker off: plain vector search, and about 1.2 GB less memory. |
 | `DOC_QUOTA_MIN_SCORE` | `0.1` | Lowest reranker score with which a document's best chunk gets a place. `0` turns the quota off. |
+| `FOLLOW_UP_SEARCH` | `1` | `0` turns the [second search](#second-search) off. |
 | `OCR_ENABLED` | `1` | `0` turns OCR off: scanned pages are skipped. |
 | `OCR_MODEL` | `qwen3.5:9b` | The Ollama model that reads scanned pages. It must be installed and able to read images. |
 | `GUARDRAIL_CLASSIFIER` | `1` | `0` turns the topic check off. |
@@ -316,7 +320,7 @@ about 20 to 50 seconds per page on an M5 Mac, and the upload request stays open 
 | Field | Default | Meaning |
 |---|---|---|
 | `question` | required | At least 2 characters. |
-| `top_k` | your setting (`4`) | Number of chunks the model gets (1–10). With the reranker on, the search fetches 8 chunks, or 2 × `top_k` if that is more (20 for `top_k` 10), and the reranker keeps the best `top_k`. With hybrid search on, those are the best of the fused list. |
+| `top_k` | your setting (`4`) | Number of chunks the model gets (1–10). With the reranker on, the search fetches 12 chunks, or 2 × `top_k` if that is more (20 for `top_k` 10), and the reranker keeps the best `top_k`. A question that asks for a list gets up to twice as many (at most 10), and a second search can add up to 4. With hybrid search on, those are the best of the fused list. |
 | `document_ids` | all documents | Search only these documents (ids from `GET /documents`, at most 200). |
 | `regenerate` | `false` | Replace the answer to the last question. Send the same question again. |
 | `language` | from the question's alphabet | `bg` or `en`: the language of the fixed reply when a question is refused. The web interface sends its own language. |
@@ -421,7 +425,7 @@ question runs both:
 3. **Fusion**: Reciprocal Rank Fusion. Each chunk scores `1 / (60 + rank)` in each list it appears in, summed.
    Only ranks count, because cosine similarity and `ts_rank_cd` are on different scales. A chunk that both
    searches found usually comes first.
-4. **Reranking**: the best 8 fused chunks (or 2 × `top_k`, if that is more) go to `bge-reranker-v2-m3`, which
+4. **Reranking**: the best 12 fused chunks (or 2 × `top_k`, if that is more) go to `bge-reranker-v2-m3`, which
    keeps the best `top_k`. With the
    reranker off, the best `top_k` fused chunks are used directly.
 
@@ -442,8 +446,8 @@ once), and PostgreSQL keeps it up to date for new chunks. No re-ingest is needed
 
 ## Questions about several documents
 
-Two steps after the search help questions such as "compare X and Y" or "which documents mention Z". Neither gives the
-model more chunks than `top_k` (except one per sub-question if there are more of those), so the prompt doesn't grow.
+These steps help questions such as "compare X and Y" or "which documents mention Z". The first two don't give the model
+more chunks than `top_k` (except one per sub-question if there are more of those); the third one does.
 
 **Document quota** (`app/services/result_selection.py`). After reranking, the best chunk of each document that scores at
 least `DOC_QUOTA_MIN_SCORE` gets a place first, then the best remaining chunks fill the rest. It needs the reranker.
@@ -454,7 +458,13 @@ decides, and writes 2 to 4 sub-questions. Sub-questions that point at another pa
 The whole question and each part are searched and reranked separately. A chunk keeps its best score, and the best chunk
 of every part gets a place. If splitting fails, the question is searched as it is.
 
-**Results** (29 December 2026, vector search, reranker, `top_k` 4, judged by `gemma4:12b`, one run each):
+**More chunks for lists** (`places_for` in `app/services/result_selection.py`). The answer to "which authors ...?" is
+spread over many documents, so 4 chunks can't hold it. A question with "кои", "изброй", "which authors", "list all"
+and the like gets 2 × `top_k` chunks, at most 10 (4 → 8). The words are matched by a pattern, without the model.
+Added on 30 December 2026 and **not evaluated yet**. The words were chosen after reading `bg_multi`, so its results will
+be a little optimistic.
+
+**Results** (29 December 2026, before the longer lists and the second search, vector search, reranker, `top_k` 4, judged by `gemma4:12b`, one run each):
 
 | Set | Settings | Correct | Faithfulness | Needed passages found |
 |---|---|---|---|---|
@@ -472,7 +482,7 @@ of every part gets a place. If splitting fails, the question is searched as it i
 - **The quota at 0.1 changed no chunk on `bg_multi`.** Documents rarely lose their place to another one; the missing
   ones aren't among the candidates or score near 0. Below 0.1 it swaps in chunks that don't answer the question.
 - **More candidates** (12 instead of 8) raised the passages found on `bg_multi` from 0.72 to 0.77 in search-only runs.
-  The app still uses 8, because 12 wasn't judged on its own on the other sets.
+  The app uses 12 since 30 December 2026, although 12 wasn't judged on its own on the other sets.
 - **Hybrid search with stemming** gave mixed search results on `bg_multi`: worse with 8 and 12 candidates, better with 20.
 - **Still wrong:** 7 `bg_multi` questions in all four runs, mostly "which authors ...", and 10 of the 15 chained `bg_hard`
   questions, where the second search depends on the first answer.
@@ -480,6 +490,26 @@ of every part gets a place. If splitting fails, the question is searched as it i
   splitting, one of the two was answered.
 - The splitter prompt was chosen after a stricter one lost useful splits on `bg_multi`, so its results there are a
   little optimistic.
+
+## Second search
+
+Some questions need one answer before the next search is possible: "Where was the author of X born?" first has to find
+out who wrote X. After the first search (`app/services/follow_up_search.py`):
+
+1. If the reranker is sure that a chunk answers the question (score of at least 0.98, `CLEAR_MATCH`; for a split
+   question, one for every part), nothing is checked and the answer is written right away.
+2. Otherwise the model reads the chunks and says whether a fact is missing. If so, it writes one search question for it,
+   with the names it just read.
+3. That question goes through the normal search. Up to 4 new chunks are added, 12 in total at most; the weakest chunks of
+   the first search make room.
+
+There is never a third search. If the check fails, the question is answered from the first search. Questions that the
+guardrails refuse and requests for a summary are not checked. The query is in the log (`rag.follow_up`) and in the
+source's `metadata.follow_up_query`. `FOLLOW_UP_SEARCH=0` turns the step off.
+
+**Not evaluated yet with the current code.** An earlier version, judged on 21 December 2026 together with question
+splitting and hybrid search, raised the chained `bg_hard` questions from 2 to 8 correct of 15 and the median time from 7.9 to
+11.6 s. The check was skipped for 6 of the 15, because the reranker is sure about the first step, and 5 of those were wrong.
 
 ## Guardrails
 
@@ -761,10 +791,12 @@ Without `--rerank` the runner uses plain vector search, as the app did before th
 | `--ids a,b,c` | Only these question ids. |
 | `--top-k N` | Number of chunks the model gets (default 3). |
 | `--rerank` | Rerank with `bge-reranker-v2-m3`, as the app does. |
-| `--candidates N` | With `--rerank`: the least number of chunks the reranker chooses from (default 8); 2 × `--top-k` if that is more. |
+| `--candidates N` | With `--rerank`: the least number of chunks the reranker chooses from (default 12; use 8 to compare with runs before December 30, 2026); 2 × `--top-k` if that is more. |
 | `--hybrid` | Hybrid search (vector + keyword, fused with RRF), as the app's Hybrid search setting. |
 | `--decompose` | Split multi-part questions, as the app's setting. |
 | `--doc-quota SCORE` | The per-document quota, as `DOC_QUOTA_MIN_SCORE` in the app (`0.1`). Off by default here, to compare with older runs. |
+| `--follow-up` | Search a second time for a missing fact, as the app does. Not with `--retrieval-only`. |
+| `--more-for-lists` | Up to twice `--top-k` chunks for questions that ask for a list, as the app does. |
 | `--retrieval-only` | Only search, without answers or judge: the retrieval metrics in seconds. |
 | `--no-guardrails` | Without the topic check and the retrieval gate. The runs before December 25, 2026 had neither. The rules in the prompt stay. |
 | `--label TEXT` | Added to the run name, for example `rerank` gives `baseline-bg-rerank`. |

@@ -19,7 +19,7 @@ from app.schemas.query import ChunkSource
 
 RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 # How many chunks the vector search fetches for the reranker to choose from
-RERANK_CANDIDATES = 8
+RERANK_CANDIDATES = 12
 MAX_TOKENS = 512
 
 _lock = threading.Lock()  # one call at a time, as for the embedding model (app/services/embeddings.py)

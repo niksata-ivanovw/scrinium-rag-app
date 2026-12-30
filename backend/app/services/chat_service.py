@@ -10,14 +10,15 @@ from llama_index.core.base.llms.generic_utils import messages_to_history_str
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.prompts import PromptTemplate
-from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
+from llama_index.core.schema import MetadataMode, NodeWithScore, QueryBundle, TextNode
 
 from app.schemas.query import ChunkSource
 from app.services import guardrails as guards
+from app.services.follow_up_search import add_follow_up, follow_up_query, has_clear_match
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K, rrf_fuse
 from app.services.query_decomposition import decompose, parts_instruction
 from app.services.reranker import RERANK_CANDIDATES, Reranker
-from app.services.result_selection import FOUND_FOR_KEY, select, select_for_parts
+from app.services.result_selection import FOUND_FOR_KEY, places_for, select, select_for_parts
 from app.services.retriever import VectorRetrieverService
 
 logger = logging.getLogger("rag.chat")
@@ -30,9 +31,12 @@ SYSTEM_PROMPT = (
 )
 
 # {not_found} and {off_topic} are filled in by context_prompt_for, {context_str} by LlamaIndex
-CONTEXT_PROMPT = """Here are the relevant excerpts from the documents the user selected for this search:
+# Also what the model reads when it checks whether a fact is missing (follow_up_search.py)
+CONTEXT_HEADER = """Here are the relevant excerpts from the documents the user selected for this search:
 
-{context_str}
+{context_str}"""
+
+CONTEXT_PROMPT = CONTEXT_HEADER + """
 
 Instruction: Answer the user's latest question using ONLY facts stated in the excerpts above.
 Use the earlier conversation only to understand what the question refers to, never as a source of facts.
@@ -100,7 +104,7 @@ def filter_history_by_scope(history: List[ChatMessage], scope: Optional[List[int
 
 
 # The reranker chooses from at least this many candidates per chunk it keeps, so it always has something to
-# filter out: with top_k 4 it scores 8 chunks (RERANK_CANDIDATES), with top_k 10 it scores 20.
+# filter out: with top_k 4 it scores 12 chunks (RERANK_CANDIDATES), with top_k 10 it scores 20.
 CANDIDATES_PER_RESULT = 2
 
 
@@ -129,6 +133,7 @@ class _ChunkRetriever(BaseRetriever):
     With a reranker, the search fetches rerank_candidates(top_k) chunks to choose from, and `quota_min_score` turns
     on the per-document quota (app/services/result_selection.py). Without one, the search's best `top_k` are used,
     because the quota needs scores that say how well a chunk answers the question.
+    `more_for_lists` gives a question that asks for a list more than `top_k` chunks (places_for).
     """
 
     def __init__(
@@ -140,6 +145,7 @@ class _ChunkRetriever(BaseRetriever):
         reranker: Optional[Reranker] = None,
         candidates: int = RERANK_CANDIDATES,
         quota_min_score: Optional[float] = None,
+        more_for_lists: bool = False,
     ):
         super().__init__()
         self._service = service
@@ -147,22 +153,27 @@ class _ChunkRetriever(BaseRetriever):
         self._top_k = top_k
         self._document_ids = document_ids
         self._reranker = reranker
-        self._candidates = rerank_candidates(top_k, candidates)
+        self._min_candidates = candidates
         self._quota_min_score = quota_min_score
+        self._more_for_lists = more_for_lists
 
     def find(self, question: str, limit: int) -> List[ChunkSource]:
         """The search itself: the best `limit` chunks, before reranking."""
         raise NotImplementedError
 
+    def _places(self, question: str) -> int:
+        return places_for(question, self._top_k) if self._more_for_lists else self._top_k
+
     def _retrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
         question = query_bundle.query_str
+        top_k = self._places(question)
         if not self._reranker:
-            return sources_to_nodes(self.find(question, self._top_k))
-        found = self.find(question, self._candidates)
+            return sources_to_nodes(self.find(question, top_k))
+        found = self.find(question, rerank_candidates(top_k, self._min_candidates))
         if self._quota_min_score is None:
-            return sources_to_nodes(self._reranker.rerank(question, found, self._top_k))
+            return sources_to_nodes(self._reranker.rerank(question, found, top_k))
         ranked = self._reranker.rerank(question, found, len(found))
-        return sources_to_nodes(select(ranked, self._top_k, self._quota_min_score))
+        return sources_to_nodes(select(ranked, top_k, self._quota_min_score))
 
     def retrieve_parts(self, question: str, parts: Sequence[str]) -> List[NodeWithScore]:
         """
@@ -170,14 +181,15 @@ class _ChunkRetriever(BaseRetriever):
         chooses from all the results together. The whole question is included because a part can lose a detail.
         """
         queries = [question, *parts]
+        top_k = self._places(question)
         if not self._reranker:
-            fused = rrf_fuse([self.find(query, self._top_k) for query in queries], k=RRF_K)
-            return sources_to_nodes(fused[: max(self._top_k, len(parts))])
+            fused = rrf_fuse([self.find(query, top_k) for query in queries], k=RRF_K)
+            return sources_to_nodes(fused[: max(top_k, len(parts))])
         results = []
         for query in queries:
-            found = self.find(query, self._candidates)
+            found = self.find(query, rerank_candidates(top_k, self._min_candidates))
             results.append(self._reranker.rerank(query, found, len(found)))
-        return sources_to_nodes(select_for_parts(question, parts, results, self._top_k, self._quota_min_score))
+        return sources_to_nodes(select_for_parts(question, parts, results, top_k, self._quota_min_score))
 
 
 class PgVectorRetriever(_ChunkRetriever):
@@ -198,7 +210,7 @@ class HybridRetriever(_ChunkRetriever):
 
     def __init__(self, *args, per_search: int = HYBRID_CANDIDATES, rrf_k: int = RRF_K, **kwargs):
         super().__init__(*args, **kwargs)
-        self._per_search = max(per_search, self._candidates)
+        self._per_search = per_search  # find() raises it to its limit if that is more
         self._rrf_k = rrf_k
 
     def find(self, question: str, limit: int) -> List[ChunkSource]:
@@ -235,6 +247,11 @@ def cancellable(tokens: Generator[str, None, None], cancel: threading.Event) -> 
         tokens.close()
 
 
+def context_text(nodes: Sequence[NodeWithScore]) -> str:
+    """The excerpts as the answer prompt shows them."""
+    return "\n\n".join(node.node.get_content(MetadataMode.LLM) for node in nodes)
+
+
 class _RefusalSynthesizer:
     """Stands in for the answer step when a question is refused: replies with a fixed text, without the LLM."""
 
@@ -269,6 +286,9 @@ class RAGChatEngine(CondensePlusContextChatEngine):
     # Splits a question that asks for several things into sub-questions; None = search every question as it is
     decompose_llm: Optional[LLM] = None
     sub_questions: Sequence[str] = ()  # of the current question, empty if it wasn't split
+    # Writes the query of the second search (app/services/follow_up_search.py); None = search once
+    follow_up_llm: Optional[LLM] = None
+    follow_up: Optional[str] = None  # the second search for the current question, if there was one
     language: str = "en"  # of the refusal
     # guardrails.OFF_TOPIC or NOT_FOUND once the question is refused
     refusal: Optional[str] = None
@@ -294,13 +314,35 @@ class RAGChatEngine(CondensePlusContextChatEngine):
         if self.refusal is not None:
             return []
         nodes = self._search(message)
-        if self.guardrails is None:
-            return nodes
         # "Summarize the document" matches no single chunk well, so only an empty result stops it
-        if (self._overview and nodes) or guards.passes_gate(nodes, self.guardrails.config):
+        if self.guardrails is not None and not (
+            (self._overview and nodes) or guards.passes_gate(nodes, self.guardrails.config)
+        ):
+            self.refusal = guards.NOT_FOUND
+            return []  # the chunks were not used, so they are not shown as sources
+        return self._search_again(message, nodes)
+
+    def _search_again(self, message: str, nodes: List[NodeWithScore]) -> List[NodeWithScore]:
+        """`nodes`, plus the results of one more search if they lack a fact the question needs."""
+        if self.follow_up_llm is None or self._overview or not nodes or self._clear_match(nodes):
             return nodes
-        self.refusal = guards.NOT_FOUND
-        return []  # the chunks were not used, so they are not shown as sources
+        query = follow_up_query(
+            message, CONTEXT_HEADER.format(context_str=context_text(nodes)), [message, *self.sub_questions],
+            self.follow_up_llm,
+        )
+        if query is None:
+            return nodes
+        self.follow_up = query
+        return add_follow_up(nodes, super()._get_nodes(query), query)
+
+    def _clear_match(self, nodes: Sequence[NodeWithScore]) -> bool:
+        """Whether the reranker is sure about the question, or about every part of a split one."""
+        if not self.sub_questions:
+            return has_clear_match(nodes)
+        return all(
+            has_clear_match([n for n in nodes if n.node.metadata.get(FOUND_FOR_KEY) == part])
+            for part in self.sub_questions
+        )
 
     def _search(self, message: str) -> List[NodeWithScore]:
         # `message` is the standalone question: a follow-up was already rewritten
@@ -351,6 +393,7 @@ def build_chat_engine(
     guardrails: Optional[guards.Guardrails] = None,
     language: str = "en",
     decompose_llm: Optional[LLM] = None,
+    follow_up_llm: Optional[LLM] = None,
 ) -> RAGChatEngine:
     """
     `history` is the user's stored conversation (oldest first), each message tagged with its document scope.
@@ -359,6 +402,7 @@ def build_chat_engine(
     `language` ('bg' or 'en') is the language of the refusals.
     With `decompose_llm`, a question that asks for several things is split and searched part by part; the
     retriever must then have retrieve_parts (PgVectorRetriever and HybridRetriever do).
+    With `follow_up_llm`, a fact that the first search didn't find is searched for once more.
     """
     scope = scope_of(document_ids)
     engine = RAGChatEngine.from_defaults(
@@ -376,4 +420,5 @@ def build_chat_engine(
     engine.guardrails = guardrails
     engine.language = language
     engine.decompose_llm = decompose_llm
+    engine.follow_up_llm = follow_up_llm
     return engine

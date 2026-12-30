@@ -7,6 +7,7 @@ high enough gets a place first, and the rest are filled by score. Like MMR this 
 it only looks at which document a chunk is from.
 """
 import os
+import re
 from typing import Hashable, List, Mapping, Optional, Sequence
 
 from app.schemas.query import ChunkSource
@@ -17,6 +18,28 @@ from app.services.hybrid_search import chunk_key
 DEFAULT_QUOTA_MIN_SCORE = 0.1
 # Metadata key on a chunk of a split question: the question or sub-question it scored best for
 FOUND_FOR_KEY = "found_for"
+
+# The most chunks a question that asks for a list gets, unless the user's own setting is higher
+MAX_LIST_TOP_K = 10
+# "Кои" is always plural; "кой" isn't. In English the noun after "which" tells ("which authors"), also with an
+# adjective for the usual ones ("which Bulgarian authors", but not "which author writes").
+_ASKS_FOR_LIST = re.compile(
+    r"\b(кои|изброй(те)?|всички|колко от)\b"
+    r"|\bwhich\s+(of|are|(?!(?:is|was|does|has|this)\b)\w+(?<!s)s)\b"
+    r"|\bwhich\s+\w+\s+(authors|writers|poets|people|documents|files|books|works|countries|cities|companies|years)\b"
+    r"|\b(what|who) are\b|\b(list|name|give me) (all|every)\b|\blist the\b|\bhow many of\b",
+    re.IGNORECASE,
+)
+
+
+def places_for(question: str, top_k: int) -> int:
+    """
+    How many chunks the LLM gets for this question. The answer to "which authors ...?" is spread over many
+    documents, one chunk each, so `top_k` places are too few: a question that asks for a list gets twice as many.
+    """
+    if not _ASKS_FOR_LIST.search(question):
+        return top_k
+    return max(top_k, min(2 * top_k, MAX_LIST_TOP_K))
 
 
 def quota_from_env(env: Mapping[str, str] = os.environ) -> Optional[float]:
