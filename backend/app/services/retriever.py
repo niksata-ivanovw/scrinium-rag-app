@@ -22,7 +22,8 @@ VECTOR_SQL = """
     LIMIT %(top_k)s;
 """
 
-# Full-text search over content_tsv (migration 0007, GIN index). ts_rank_cd normalization 1 divides by
+# Full-text search over content_tsv (GIN index). The column holds stems, and stemmed_tsquery stems the question's
+# words the same way (migration 0008). ts_rank_cd normalization 1 divides by
 # 1 + log(length), so long chunks don't win only because they contain more words.
 # The cosine similarity is computed too, so every result shows the same kind of score in the app.
 KEYWORD_SQL = """
@@ -30,7 +31,7 @@ KEYWORD_SQL = """
            ts_rank_cd(c.content_tsv, q, 1) AS keyword_score
     FROM document_chunks c
     JOIN documents d ON d.id = c.document_id
-    CROSS JOIN websearch_to_tsquery('simple', %(query)s) AS q
+    CROSS JOIN stemmed_tsquery(%(query)s) AS q
     WHERE d.user_id = %(user_id)s
       AND (%(ids)s::bigint[] IS NULL OR d.id = ANY(%(ids)s::bigint[]))
       AND c.content_tsv @@ q
@@ -108,7 +109,8 @@ class VectorRetrieverService:
         query_vector=None,
     ) -> List[ChunkSource]:
         """
-        Full-text search over the same chunks as search(): chunks that contain any content word of the question,
+        Full-text search over the same chunks as search(): chunks that contain any content word of the question
+        (in any form the stemmer recognises),
         best ts_rank_cd first (score in metadata["keyword_score"]). Empty if the question has no content words.
         """
         query = keyword_query(query_text)
