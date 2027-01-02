@@ -547,8 +547,8 @@ determined user can get, and don't put secrets in it.
 
 ## Tests
 
-Unit tests for the keyword query, the fusion, the hybrid retriever, the stemmer, question splitting, the document
-quota, the guardrails, the suggested questions and the OCR of scanned pages. They need no models or Ollama. The stemmer
+Unit tests for the keyword query, the fusion, the hybrid retriever, the stemmer, question splitting, the second search, the
+document quota, the guardrails, the suggested questions and the OCR of scanned pages. They need no models or Ollama. The stemmer
 tests need the database with migration `0008` and are skipped without it:
 
 ```bash
