@@ -205,7 +205,7 @@ These variables control retrieval and the [guardrails](#guardrails):
 | Variable | Default | Purpose |
 |---|---|---|
 | `RERANK_ENABLED` | `1` | `0` turns the reranker off: plain vector search, and about 1.2 GB less memory. |
-| `LLM_CONTEXT_WINDOW` | `8192` | Tokens the answer model can hold: instructions, conversation, excerpts and answer. Less memory than the model's maximum. Excerpts that don't fit are left out, weakest first. OCR uses the same value, so a much lower one can cut off dense scanned pages. |
+| `LLM_CONTEXT_WINDOW` | `8192` | Tokens the answer model can hold: instructions, conversation, excerpts and answer. The model's maximum would reserve more memory; see [Second search](#second-search) for what was measured. Excerpts that don't fit are left out, weakest first. OCR uses the same value, so a much lower one can cut off dense scanned pages. |
 | `DOC_QUOTA_MIN_SCORE` | `0.1` | Lowest reranker score with which a document's best chunk gets a place. `0` turns the quota off. |
 | `OCR_ENABLED` | `1` | `0` turns OCR off: scanned pages are skipped. |
 | `OCR_MODEL` | `qwen3.5:9b` | The Ollama model that reads scanned pages. It must be installed and able to read images. |
@@ -514,9 +514,27 @@ There is never a third search. If the check fails, the question is answered from
 looks only at the first search. The app shows the query under each source it found, as `metadata.follow_up_query` in
 the API.
 
-**Not evaluated in this version yet.** An earlier version (hybrid search with stemming, splitting and a different prompt
-together, 21 December 2026) answered 8 of the 15 chained `bg_hard` questions, against 2 without splitting and second
-search. The reranker's clear match had skipped the check for 6 of the 15, and 5 of those 6 were wrong.
+**Results** (2 January 2027, vector search, reranker, 8 candidates, `top_k` 4, document quota, no splitting, 8192-token
+context, judged by `gemma4:12b`, one run each):
+
+| `bg_hard` | Without | With second search |
+|---|---|---|
+| Chained (15) | 4 | 8 |
+| Multi-part (15) | 14 | 12 |
+| Unnamed subject (15) | 14 | 14 |
+| No answer (15) | 15 | 15 |
+| All (60) | 47 | 49 |
+| Faithful answers | 56 | 55 |
+| Median time | 10.4 s | 12.9 s |
+
+- A second search ran for 13 of the 60 questions: 5 became correct and none became wrong. The 3 questions that got worse
+  had no second search and the same excerpts, so they are noise. The total is within the noise too.
+- On `bg` it ran for 5 of the 92 questions. All 5 are correct with and without it, but their median time rose from 14.6
+  to 20.6 s.
+- 7 chained questions are still wrong. For 4 of them the check was skipped after a clear match. The other 3 had a second
+  search, but it asked for something already known or the model answered wrongly.
+- **Memory:** `qwen3.5:9b` took 8.6 GB for one question, but over 60 questions in a row it reached 13 GB without and 19 GB
+  with the second search. The context stayed at 8192 tokens, so the limit alone doesn't keep memory down.
 
 ## Guardrails
 
