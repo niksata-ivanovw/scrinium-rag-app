@@ -79,6 +79,7 @@ def _make_engine(request: QueryRequest, user_id: int, turn: chat_history.Turn, d
         guardrails=Guardrails(guardrail_config, classifier_llm),
         language=request.language or detect_language(request.question),
         decompose_llm=condense_llm if settings.decompose_enabled else None,
+        follow_up_llm=condense_llm if settings.follow_up_enabled else None,
     )
 
 

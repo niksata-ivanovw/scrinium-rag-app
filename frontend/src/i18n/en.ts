@@ -122,6 +122,7 @@ export const en: Dictionary = {
     scoreTitle: 'Cosine similarity between the vector and the question',
     similarity: 'similarity',
     section: 'Section:',
+    secondSearch: 'Found by a second search:',
   },
 
   upload: {
@@ -276,6 +277,9 @@ export const en: Dictionary = {
     decompose: 'Split multi-part questions',
     decomposeDesc:
       'When a question asks for several things, such as a comparison, each part is searched on its own. Helps with questions about more than one document, but those answers take longer.',
+    followUp: 'Second search',
+    followUpDesc:
+      'If a fact is missing from the excerpts found, the model searches once more for it. Helps with chained questions such as "Where was the author of … born?", but some answers take longer.',
     rerank: 'Rerank excerpts',
     rerankDesc:
       'A second model orders the excerpts found by how well they answer the question. The order is more accurate, but search is slower and uses more memory.',

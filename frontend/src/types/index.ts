@@ -149,6 +149,8 @@ export interface UserSettings {
   hybrid_enabled: boolean;
   /** split a question that asks for several things and search each part */
   decompose_enabled: boolean;
+  /** search a second time for a fact the first search didn't find */
+  follow_up_enabled: boolean;
   /** The prompt in use: the user's own, or the default one */
   system_prompt: string;
   default_system_prompt: string;
@@ -158,7 +160,7 @@ export interface UserSettings {
 }
 
 /** PATCH /settings: only the fields that change */
-export type SettingsUpdate = Partial<Pick<UserSettings, 'top_k' | 'hybrid_enabled' | 'decompose_enabled' | 'rerank_enabled' | 'system_prompt' | 'answer_model'>>;
+export type SettingsUpdate = Partial<Pick<UserSettings, 'top_k' | 'hybrid_enabled' | 'decompose_enabled' | 'follow_up_enabled' | 'rerank_enabled' | 'system_prompt' | 'answer_model'>>;
 
 export interface ModelItem {
   name: string;

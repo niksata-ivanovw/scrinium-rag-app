@@ -10,10 +10,12 @@ from llama_index.core.base.llms.generic_utils import messages_to_history_str
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.prompts import PromptTemplate
-from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
+from llama_index.core.schema import MetadataMode, NodeWithScore, QueryBundle, TextNode
+from llama_index.core.utils import get_tokenizer
 
 from app.schemas.query import ChunkSource
 from app.services import guardrails as guards
+from app.services.follow_up_search import FOLLOW_UP_KEY, add_follow_up, follow_up_query, has_clear_match
 from app.services.hybrid_search import HYBRID_CANDIDATES, RRF_K, rrf_fuse
 from app.services.query_decomposition import decompose, parts_instruction
 from app.services.reranker import RERANK_CANDIDATES, Reranker
@@ -29,10 +31,13 @@ SYSTEM_PROMPT = (
     "Answer in the language of the user's question."
 )
 
-# {not_found} and {off_topic} are filled in by context_prompt_for, {context_str} by LlamaIndex
-CONTEXT_PROMPT = """Here are the relevant excerpts from the documents the user selected for this search:
+# Also the beginning of the prompt that checks what is missing (follow_up_search.py)
+CONTEXT_HEADER = """Here are the relevant excerpts from the documents the user selected for this search:
 
-{context_str}
+{context_str}"""
+
+# {not_found} and {off_topic} are filled in by context_prompt_for, {context_str} by LlamaIndex
+CONTEXT_PROMPT = CONTEXT_HEADER + """
 
 Instruction: Answer the user's latest question using ONLY facts stated in the excerpts above.
 Use the earlier conversation only to understand what the question refers to, never as a source of facts.
@@ -110,7 +115,7 @@ def rerank_candidates(top_k: int, minimum: int = RERANK_CANDIDATES) -> int:
 
 
 # Metadata that the search adds to a chunk: for the app and the logs, not for the LLM
-_SEARCH_KEYS = ["rrf_score", "keyword_score", FOUND_FOR_KEY]
+_SEARCH_KEYS = ["rrf_score", "keyword_score", FOUND_FOR_KEY, FOLLOW_UP_KEY]
 
 
 def sources_to_nodes(sources: List[ChunkSource]) -> List[NodeWithScore]:
@@ -235,6 +240,36 @@ def cancellable(tokens: Generator[str, None, None], cancel: threading.Event) -> 
         tokens.close()
 
 
+# Room kept free for the answer in the model's context window
+ANSWER_TOKENS = 1024
+
+
+def count_tokens(text: str) -> int:
+    """LlamaIndex's own count. For Bulgarian it is about a third higher than qwen's, so it errs on the safe side."""
+    return len(get_tokenizer()(text))
+
+
+def context_text(nodes: Sequence[NodeWithScore]) -> str:
+    """The excerpts as the answer prompt shows them."""
+    return "\n\n".join(node.node.get_content(MetadataMode.LLM) for node in nodes)
+
+
+def fit_to_budget(nodes: Sequence[NodeWithScore], budget: int) -> List[NodeWithScore]:
+    """
+    Leaves out chunks until the rest fit in `budget` tokens: first the weakest of the first search (they are ordered
+    by score) down to one, then those of the second search, which are at the end. At least one chunk stays. Without
+    this, Ollama would cut the beginning of a prompt that is too long, or LlamaIndex would split it over several calls.
+    """
+    first = [n for n in nodes if FOLLOW_UP_KEY not in n.node.metadata]
+    second = [n for n in nodes if FOLLOW_UP_KEY in n.node.metadata]
+    while len(first) + len(second) > 1 and count_tokens(context_text([*first, *second])) > budget:
+        (first if len(first) > 1 or not second else second).pop()
+    kept = [*first, *second]
+    if len(kept) < len(nodes):
+        logger.info("%d of %d excerpts fit in the context window", len(kept), len(nodes))
+    return kept
+
+
 class _RefusalSynthesizer:
     """Stands in for the answer step when a question is refused: replies with a fixed text, without the LLM."""
 
@@ -269,6 +304,9 @@ class RAGChatEngine(CondensePlusContextChatEngine):
     # Splits a question that asks for several things into sub-questions; None = search every question as it is
     decompose_llm: Optional[LLM] = None
     sub_questions: Sequence[str] = ()  # of the current question, empty if it wasn't split
+    # Looks for a missing fact and writes the query of a second search; None = search once
+    follow_up_llm: Optional[LLM] = None
+    second_query: str = ""  # of the current question, empty if there was no second search
     language: str = "en"  # of the refusal
     # guardrails.OFF_TOPIC or NOT_FOUND once the question is refused
     refusal: Optional[str] = None
@@ -294,13 +332,32 @@ class RAGChatEngine(CondensePlusContextChatEngine):
         if self.refusal is not None:
             return []
         nodes = self._search(message)
-        if self.guardrails is None:
+        # "Summarize the document" matches no single chunk well, so only an empty result stops it.
+        # The gate comes before the second search, which costs an LLM call and has a query of its own.
+        if self.guardrails is not None and not (
+            (self._overview and nodes) or guards.passes_gate(nodes, self.guardrails.config)
+        ):
+            self.refusal = guards.NOT_FOUND
+            return []  # the chunks were not used, so they are not shown as sources
+        clear = has_clear_match(nodes, self.sub_questions)
+        budget = self._context_budget(message)
+        nodes = fit_to_budget(nodes, budget)
+        if self.follow_up_llm is None or not nodes or clear or self._overview:
             return nodes
-        # "Summarize the document" matches no single chunk well, so only an empty result stops it
-        if (self._overview and nodes) or guards.passes_gate(nodes, self.guardrails.config):
+        query = follow_up_query(
+            message, CONTEXT_HEADER.format(context_str=context_text(nodes)), [message, *self.sub_questions],
+            self.follow_up_llm,
+        )
+        if not query:
             return nodes
-        self.refusal = guards.NOT_FOUND
-        return []  # the chunks were not used, so they are not shown as sources
+        self.second_query = query
+        return fit_to_budget(add_follow_up(nodes, super()._get_nodes(query), query), budget)
+
+    def _context_budget(self, message: str) -> int:
+        """Tokens left for the excerpts after the instructions, the conversation, the question and the answer."""
+        history = "\n".join(str(m.content) for m in self._memory.get(input=message))
+        other = [self._context_prompt_template.template, self._system_prompt or "", history, message]
+        return self._llm.metadata.context_window - ANSWER_TOKENS - count_tokens("\n".join(other))
 
     def _search(self, message: str) -> List[NodeWithScore]:
         # `message` is the standalone question: a follow-up was already rewritten
@@ -351,6 +408,7 @@ def build_chat_engine(
     guardrails: Optional[guards.Guardrails] = None,
     language: str = "en",
     decompose_llm: Optional[LLM] = None,
+    follow_up_llm: Optional[LLM] = None,
 ) -> RAGChatEngine:
     """
     `history` is the user's stored conversation (oldest first), each message tagged with its document scope.
@@ -359,6 +417,7 @@ def build_chat_engine(
     `language` ('bg' or 'en') is the language of the refusals.
     With `decompose_llm`, a question that asks for several things is split and searched part by part; the
     retriever must then have retrieve_parts (PgVectorRetriever and HybridRetriever do).
+    With `follow_up_llm`, a fact that the first search didn't find is searched for once more.
     """
     scope = scope_of(document_ids)
     engine = RAGChatEngine.from_defaults(
@@ -376,4 +435,5 @@ def build_chat_engine(
     engine.guardrails = guardrails
     engine.language = language
     engine.decompose_llm = decompose_llm
+    engine.follow_up_llm = follow_up_llm
     return engine
